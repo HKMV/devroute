@@ -1,4 +1,5 @@
 pub(crate) mod logs;
+pub(crate) mod single_instance;
 
 pub const APP_NAME: &str = env!("CARGO_PKG_NAME");
 pub const TIME_MILLISECOND_FORMAT: &str =

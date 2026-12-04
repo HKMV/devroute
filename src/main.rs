@@ -44,6 +44,14 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() -> anyhow::Result<()> {
+    let headless = std::env::args().any(|a| a == "--headless");
+
+    // 界面模式只允许一个实例：第二次启动把已经在跑的窗口叫到前台就退出。
+    // 放在最前面，别让第二个实例先去动系统代理清理之类的共享状态。
+    if !headless && libs::single_instance::activate_existing() {
+        return Ok(());
+    }
+
     // 语言：两种模式统一在入口初始化（读取失败回退 auto → 系统语言）
     let lang = core::config::AppConfig::init()
         .map(|c| c.language)
@@ -53,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     // 上次意外退出可能残留了系统代理（备份的是死代理），启动即识别并清掉
     ui::controller::sysproxy::cleanup_leftover();
 
-    if std::env::args().any(|a| a == "--headless") {
+    if headless {
         attach_parent_console();
         libs::logs::init_default()?;
         let config = core::config::AppConfig::init()?;
