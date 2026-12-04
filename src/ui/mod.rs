@@ -50,6 +50,11 @@ pub fn run() -> anyhow::Result<()> {
     let (log_tx, log_rx) = app::channel::<String>();
     crate::libs::logs::init_default_with_ui(move |line| log_tx.send(line))?;
 
+    // 任务栏按钮要在启动/停止时换色，就得让 Windows 认窗口自己的图标，
+    // 而不是回退到开始菜单快捷方式里的静态图标（详见 set_explicit_app_id）。
+    // 必须在建窗口之前设，设晚了按钮已经按快捷方式图标建好了。
+    view::set_explicit_app_id("HKMV.DevRoute");
+
     // 主题：启动时应用
     let config = AppConfig::init().unwrap_or_default();
     let dark = match config.theme.as_str() {

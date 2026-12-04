@@ -1314,6 +1314,29 @@ pub fn platform_window_fixups(win: &Window) {
 #[cfg(not(target_os = "windows"))]
 pub fn platform_window_fixups(_win: &Window) {}
 
+/// 给进程一个显式 AppUserModelID。
+///
+/// 不设的话 Windows 按 exe 路径去对开始菜单里的快捷方式，任务栏按钮直接用
+/// 快捷方式那个静态图标（`IconLocation=",0"` 指向 exe 里的那张图），窗口图标
+/// 换成什么它都不看——所以以前启动/停止时按钮一直不变色。设了之后按钮认窗口
+/// 自己的图标，换色才生效。要在建窗口之前调用。
+#[cfg(target_os = "windows")]
+pub fn set_explicit_app_id(id: &str) {
+    #[link(name = "shell32")]
+    unsafe extern "C" {
+        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    }
+    let mut wide: Vec<u16> = id.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+/// 非 Windows 平台没有 shell32，留空实现让调用点不分平台
+#[cfg(not(target_os = "windows"))]
+pub fn set_explicit_app_id(_id: &str) {}
+
 /// 主题分段控件选中态（选中：色块；未选中：无框融入容器）
 pub fn refresh_theme_btns(btns: &mut [Button], sel: usize, pal: Palette) {
     for (i, b) in btns.iter_mut().enumerate() {
