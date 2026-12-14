@@ -91,7 +91,7 @@ The window has two tabs at the top. Settings and start/stop are fully separate; 
 
 **Local mirrors tab (left, default)**
 
-- **Site list**: each row is one local port plus one upstream. Enable it, hit "Start", and the local address shows the upstream page. The row's "Open" button launches your default browser; "Skip" disables upstream certificate verification (for self-signed internal certs)
+- **Site list**: each row is one local port plus one upstream. Enable it, hit "Start", and the local address shows the upstream page. **The local address is optional**: with "Set local address" (bottom right) unchecked that cell is **read-only gray text** — "auto" before start, the actual `127.0.0.1:xxxxx` after it — and the header reads "Local Port". The port is only picked on Start: Save never writes an auto-assigned port into the config, and stopping puts the cell back to "auto"; check the box to turn it into an editable input and type a port yourself (a bare `8088` works too). If a hand-typed port cannot be bound right now (taken, or inside a Windows Hyper-V/WinNAT reserved range) it is swapped for a free one and the log says why. A disabled or not-yet-started site has its "Open" button grayed out (hover to see why — the port only exists after Start); "Skip" disables upstream certificate verification (for self-signed internal certs)
 - **Site rules**: click the **Configure** button on a site row to open a centered dialog (translucent scrim + rounded card) with that site's own rules (path prefix → local address + forward prefix); the title shows the site name, and only the ✕ closes it (clicking outside does nothing — there may be unsaved edits inside). Every site keeps its own rule list, unrelated to the proxy rules
 - **Click a row to select it**: clicking anywhere on a site row (including its inputs) selects that row and focuses the input, so one click is enough to start editing
 - **Read-only while running**: once the site service is started the site list and the rules dialog are disabled as a whole ("Configure" and "Open" still work) so nobody assumes an edit already took effect; stopping restores editing
@@ -169,7 +169,8 @@ Field reference:
 
 - `proxy_listen`: proxy mode listen address
 - `proxy_enable`: whether `--headless` starts the proxy listener. The GUI ignores it and uses the Start button instead
-- `sites[].listen_addr`: local entry point (`0.0.0.0` works too; rewrites still use `127.0.0.1`)
+- `manual_local_addr`: whether site local addresses are configured by hand. `false` (default) = the Local Addr column is hidden and ports are auto-assigned on start
+- `sites[].listen_addr`: local entry point, **optional** (empty = pick a free `127.0.0.1` port on start, skipping OS-reserved ranges); a bare port (`8088`) means `127.0.0.1:8088`; `0.0.0.0` works too, and rewrites still use `127.0.0.1`
 - `sites[].upstream`: upstream site address; for `https://` either write the port or rely on 443
 - `sites[].insecure`: skip certificate verification (self-signed internal certs only)
 - `sites[].rules[].path_prefix`: requests with this prefix go to the local service (empty = every request of this site)

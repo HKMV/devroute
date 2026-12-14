@@ -1,6 +1,6 @@
 //! 纯 UI：配色、样式、控件构建。不含任何业务逻辑。
 
-use crate::core::config::{AppConfig, Rule, Site, SiteRule};
+use crate::core::config::{AppConfig, Rule, Site, SiteRule, listen_spec};
 use rust_i18n::t;
 use fltk::enums::{Align, Color, ColorDepth, Event, FrameType};
 use fltk::app;
@@ -46,6 +46,11 @@ pub const SITE_ROW_GAP: i32 = ROW_GAP;
 pub const SITE_ROW_CONTENT_W: i32 =
     4 + 26 + 10 + 120 + 10 + 120 + 10 + 190 + 10 + 90 + 10 + 168 + 4;
 pub const SITE_ROW_W: i32 = SITE_ROW_CONTENT_W + 10;
+
+/// 本地地址列：宽度。自动模式下这格是灰字只读，显示分配到的端口
+pub const SITE_LISTEN_W: i32 = 120;
+/// 上游地址列
+pub const SITE_UPSTREAM_W: i32 = 190;
 
 /// 站点内嵌规则行：前缀 → 转发地址 + 转发前缀
 pub const SITE_RULE_ROW_H: i32 = ROW_H;
@@ -281,6 +286,8 @@ pub struct View {
     pub title_bar: Flex,
     pub icon: Frame,
     pub title: Frame,
+    /// 标题栏右侧的版本号（跟着 Cargo.toml 走）
+    pub version: Frame,
     /// 顶栏：页签 + 主题 + 语言（两种模式共用）
     pub header: Flex,
     pub tab_bar: Flex,
@@ -313,9 +320,12 @@ pub struct View {
     pub site_status: Frame,
     pub sites_card: Flex,
     pub site_cap: Frame,
+    pub site_header: Flex,
     pub site_col_header_frames: Vec<Frame>,
     pub site_scroll: Scroll,
     pub site_pack: Pack,
+    /// 「手动配置本地地址」开关：关着时本地地址列整列收起
+    pub manual_addr: CheckButton,
     pub add_site_btn: Button,
     /// 站点页底部的「保存并生效」：站点行（名称/端口/上游/启用）改完直接存，
     /// 不用先点「配置」进弹窗再保存
@@ -354,6 +364,7 @@ impl View {
             title_bar: self.title_bar.clone(),
             icon: self.icon.clone(),
             title: self.title.clone(),
+            version: self.version.clone(),
             header: self.header.clone(),
             tab_bar: self.tab_bar.clone(),
             tab_btns: self.tab_btns.clone(),
@@ -382,9 +393,11 @@ impl View {
             site_status: self.site_status.clone(),
             sites_card: self.sites_card.clone(),
             site_cap: self.site_cap.clone(),
+            site_header: self.site_header.clone(),
             site_col_header_frames: self.site_col_header_frames.clone(),
             site_scroll: self.site_scroll.clone(),
             site_pack: self.site_pack.clone(),
+            manual_addr: self.manual_addr.clone(),
             add_site_btn: self.add_site_btn.clone(),
             site_page_save_btn: self.site_page_save_btn.clone(),
             overlay: self.overlay.clone(),
@@ -632,6 +645,40 @@ fn header_row(cols: &[(&str, i32)], pal: Palette) -> (Flex, Vec<Frame>) {
     (row, frames)
 }
 
+/// 本地地址列的两种形态：手动模式是可编辑输入框，自动模式是灰字只读。
+/// 表头文案跟着换，两种形态占用同一格宽度，列不会错位
+pub fn set_addr_column(frames: &[Frame], manual: bool) {
+    if frames.len() < 4 {
+        return;
+    }
+    let mut listen = frames[2].clone();
+    listen.set_label(&t!(if manual {
+        "col_site_listen"
+    } else {
+        "col_site_listen_auto"
+    }));
+    listen.set_label_color(current_pal().subtext);
+}
+
+/// 本地地址那一格的两种形态（输入框 / 只读灰字）共用一格，按模式互斥显示。
+///
+/// Fl_Flex 不给隐藏的子控件排位置（隐藏的那个一直停在 0,0），所以切换前先把当前
+/// 可见那一方的几何抄给另一方 —— 否则刚显示出来的输入框会落在窗口左上角，
+/// 看起来「勾了手动配置却输不进去」
+pub fn swap_addr_form(listen: &mut Input, hint: &mut Frame, manual: bool) {
+    if manual {
+        let (x, y, w, h) = (hint.x(), hint.y(), hint.w(), hint.h());
+        listen.resize(x, y, w, h);
+        hint.hide();
+        listen.show();
+    } else {
+        let (x, y, w, h) = (listen.x(), listen.y(), listen.w(), listen.h());
+        hint.resize(x, y, w, h);
+        listen.hide();
+        hint.show();
+    }
+}
+
 /// 构建整个窗口（不 show，由调用方决定时机）
 pub fn build(config: &AppConfig, pal: Palette) -> View {
     let mut win = Window::default().with_size(WIN_W, WIN_H).center_screen();
@@ -662,6 +709,12 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     title.set_label_color(pal.text);
     title.set_align(Align::Left | Align::Inside);
     let mut filler = Frame::default();
+    // 版本号跟着 Cargo.toml 走（发版时不用再改 UI 文案）：放在右侧按钮组左边，灰字
+    let mut version = Frame::default().with_label(&format!("v{}", env!("CARGO_PKG_VERSION")));
+    version.set_label_size(12);
+    version.set_label_color(pal.subtext);
+    version.set_align(Align::Right | Align::Inside);
+    title_bar.fixed(&version, 60);
     // GitHub 仓库：图标按钮（地址取自 Cargo.toml 的 repository），点击用系统浏览器打开
     let mut gh_btn = chrome_btn("", false);
     gh_btn.set_tooltip(env!("CARGO_PKG_REPOSITORY"));
@@ -677,6 +730,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     // 拖动挂在标题栏的每个非按钮控件上（FLTK 事件不向父级冒泡）
     attach_drag(&mut title_bar, &win);
     attach_drag(&mut title, &win);
+    attach_drag(&mut version, &win);
     attach_drag(&mut filler, &win);
     {
         let mut w = win.clone();
@@ -841,6 +895,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     let site_cap = caption(&t!("sites_title"), pal);
     sites_card.fixed(&site_cap, 26);
     let (site_header, site_col_header_frames) = header_row(&SITE_COLS, pal);
+    set_addr_column(&site_col_header_frames, config.manual_local_addr);
     sites_card.fixed(&site_header, 20);
     let mut site_scroll = Scroll::default();
     style_scroll(&mut site_scroll, pal);
@@ -851,6 +906,13 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     let mut sites_bar = Flex::default().row();
     sites_bar.set_pad(6);
     Frame::default(); // 弹性填充
+    // 默认不手动配地址：这一列收起来，端口启动时自动分配
+    let mut manual_addr = CheckButton::default().with_label(&t!("site_manual_addr"));
+    style_check(&mut manual_addr, pal, CHECK_LABEL_SIZE);
+    manual_addr.set_label_color(pal.subtext);
+    manual_addr.set_checked(config.manual_local_addr);
+    manual_addr.set_tooltip(&t!("site_manual_addr_tip"));
+    sites_bar.fixed(&manual_addr, 168);
     let mut add_site_btn = Button::default().with_label(&t!("add_site"));
     style_ghost_btn(&mut add_site_btn, pal);
     sites_bar.fixed(&add_site_btn, 96);
@@ -976,6 +1038,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
         title_bar,
         icon,
         title,
+        version,
         header,
         tab_bar: tabs,
         tab_btns,
@@ -1004,9 +1067,11 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
         site_status,
         sites_card,
         site_cap,
+        site_header,
         site_col_header_frames,
         site_scroll,
         site_pack,
+        manual_addr,
         add_site_btn,
         site_page_save_btn,
         overlay,
@@ -1113,6 +1178,8 @@ pub struct SiteWidgets {
     pub enable: CheckButton,
     pub name: Input,
     pub listen: Input,
+    /// 本地地址那一格的只读形态：自动模式下用灰字显示分配到的端口
+    pub addr_hint: Frame,
     pub upstream: Input,
     pub insecure: CheckButton,
     /// 打开「本站转发规则」浮窗
@@ -1124,8 +1191,24 @@ pub struct SiteWidgets {
     pub gaps: Vec<Button>,
 }
 
-/// 在 pack 末尾构建一行站点配置（回调由逻辑层接线）
-pub fn add_site_row_widgets(pack: &Pack, pal: Palette, idx: i32, site: &Site) -> SiteWidgets {
+/// 灰字显示的本地地址：还没分配时给一句说明，分配到了就显示真实地址
+pub fn addr_hint_text(addr: &str) -> String {
+    if addr.trim().is_empty() {
+        t!("site_addr_pending").to_string()
+    } else {
+        listen_spec(addr)
+    }
+}
+
+/// 在 pack 末尾构建一行站点配置（回调由逻辑层接线）。
+/// `manual` = 手动配置本地地址：false 时整列收起，宽度让给上游地址
+pub fn add_site_row_widgets(
+    pack: &Pack,
+    pal: Palette,
+    idx: i32,
+    site: &Site,
+    manual: bool,
+) -> SiteWidgets {
     let pack = pack.clone();
     pack.begin();
     let mut row = Flex::new(
@@ -1159,13 +1242,24 @@ pub fn add_site_row_widgets(pack: &Pack, pal: Palette, idx: i32, site: &Site) ->
     let mut listen = Input::default();
     style_input(&mut listen, pal);
     listen.set_value(&site.listen_addr);
-    row.fixed(&listen, 120);
+    // FLTK 的输入框没有 placeholder，留空 = 自动分配只能靠 tooltip + 页面提示说明
+    listen.set_tooltip(&t!("site_listen_tip"));
+    row.fixed(&listen, SITE_LISTEN_W);
+    add_gap(&mut row, &mut gaps);
+
+    // 同一格的另一种形态：自动模式下用灰字显示分配到的端口（跟输入框互斥显示）
+    let mut addr_hint = Frame::default();
+    addr_hint.set_label_size(12);
+    addr_hint.set_label_color(pal.subtext);
+    addr_hint.set_align(Align::Left | Align::Inside);
+    addr_hint.set_label(&addr_hint_text(&site.listen_addr));
+    row.fixed(&addr_hint, SITE_LISTEN_W);
     add_gap(&mut row, &mut gaps);
 
     let mut upstream = Input::default();
     style_input(&mut upstream, pal);
     upstream.set_value(&site.upstream);
-    row.fixed(&upstream, 190);
+    row.fixed(&upstream, SITE_UPSTREAM_W);
     add_gap(&mut row, &mut gaps);
 
     let mut insecure = CheckButton::default().with_label(&t!("site_insecure"));
@@ -1189,6 +1283,12 @@ pub fn add_site_row_widgets(pack: &Pack, pal: Palette, idx: i32, site: &Site) ->
     style_danger_btn(&mut del_btn, pal);
     row.fixed(&del_btn, 52);
 
+    if manual {
+        addr_hint.hide();
+    } else {
+        listen.hide();
+    }
+
     row.end();
     pack.end();
 
@@ -1197,6 +1297,7 @@ pub fn add_site_row_widgets(pack: &Pack, pal: Palette, idx: i32, site: &Site) ->
         enable,
         name,
         listen,
+        addr_hint,
         upstream,
         insecure,
         rules_btn,

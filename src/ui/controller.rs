@@ -1,6 +1,8 @@
 //! 业务逻辑：规则模型、代理/站点进程控制、配置持久化、定时刷新。
 
-use crate::core::config::{AppConfig, Host, Rule, Site, SiteRule};
+use crate::core::config::{
+    AppConfig, Host, Rule, Site, SiteRule, listen_spec, plan_listen_addrs,
+};
 use crate::core::stats::Stats;
 use crate::daemon::{self, Command};
 use crate::ui::view::{self, View};
@@ -26,6 +28,8 @@ thread_local! {
     static SELECTED_SITE: Cell<u64> = Cell::new(0);
     /// 浮窗里正在显示的站点 id（0 = 浮窗关着）
     static POPUP_SITE: Cell<u64> = Cell::new(0);
+    /// 是否手动配置本地地址：false（默认）= 本地地址列收起，启动时自动分配端口
+    static MANUAL_ADDR: Cell<bool> = Cell::new(false);
 }
 
 /// 一行规则：id 做稳定标识（删除后索引会错位，id 不会）
@@ -51,6 +55,8 @@ pub struct SiteRow {
     pub rules_btn: fltk::button::Button,
     pub open_btn: fltk::button::Button,
     pub del_btn: fltk::button::Button,
+    /// 本地地址那一格的只读形态：自动模式下灰字显示分配到的端口
+    pub addr_hint: Frame,
 }
 
 pub type SiteModel = Rc<RefCell<Vec<SiteRow>>>;
@@ -90,6 +96,38 @@ pub fn new_site_rule_model() -> SiteRuleModel {
     Rc::new(RefCell::new(Vec::new()))
 }
 
+/// 当前是否手动配置本地地址（关着 = 列表里不显示这一列，端口自动分配）
+pub fn manual_addr() -> bool {
+    MANUAL_ADDR.with(|c| c.get())
+}
+
+pub fn set_manual_addr(on: bool) {
+    MANUAL_ADDR.with(|c| c.set(on));
+}
+
+/// 切换「手动配置本地地址」：本地地址那一格在输入框和灰字之间切换。
+/// 两种形态占同一格宽度，所以列不会错位
+pub fn apply_manual_addr(v: &View, model: &SiteModel, manual: bool) {
+    set_manual_addr(manual);
+    view::set_addr_column(&v.site_col_header_frames, manual);
+    for e in model.borrow().iter() {
+        let mut listen = e.inputs[1].clone();
+        let mut hint = e.addr_hint.clone();
+        view::swap_addr_form(&mut listen, &mut hint, manual);
+    }
+    refresh_addr_hints(model);
+    app::redraw();
+}
+
+/// 灰字那一格的文案跟着模型走：还没分配就说「自动分配」，分配到了显示真实地址
+fn refresh_addr_hints(model: &SiteModel) {
+    for e in model.borrow().iter() {
+        let mut hint = e.addr_hint.clone();
+        hint.set_label(&view::addr_hint_text(&e.site.listen_addr));
+    }
+    app::redraw();
+}
+
 pub fn sites_of(model: &SiteModel) -> Vec<Site> {
     model.borrow().iter().map(|e| e.site.clone()).collect()
 }
@@ -102,8 +140,14 @@ pub fn proxy_signature(c: &AppConfig) -> String {
 /// 镜像站点的重启指纹：站点结构（启用/名称/监听/上游/校验）变了要重绑端口；
 /// 只改站点内嵌规则时走热更新，连接不会断
 pub fn sites_signature(c: &AppConfig) -> String {
+    sites_signature_of(&c.sites)
+}
+
+/// 同 `sites_signature`，但直接吃站点列表 —— 自动模式下配置里存的是空地址，
+/// 拿它算指纹会跟正在跑的实例对不上，得用内存里已绑定的那份
+pub fn sites_signature_of(sites: &[Site]) -> String {
     let mut s = String::new();
-    for site in c.sites.iter().filter(|s| s.enable) {
+    for site in sites.iter().filter(|s| s.enable) {
         s.push_str(&format!(
             "{}|{}|{}|{};",
             site.listen_addr, site.upstream, site.insecure, site.name
@@ -131,6 +175,20 @@ pub fn open_url(url: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+/// 浏览器该访问的地址：地址留空/只填端口时补齐，监听 0.0.0.0 时换成回环
+fn browser_url(raw: &str) -> String {
+    let spec = listen_spec(raw);
+    let host_port = match spec.rsplit_once(':') {
+        Some((host, port))
+            if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" =>
+        {
+            format!("127.0.0.1:{port}")
+        }
+        _ => spec,
+    };
+    format!("http://{host_port}")
 }
 
 pub fn rules_of(model: &Model) -> Vec<Rule> {
@@ -255,7 +313,7 @@ pub fn add_site(
 ) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let idx = model.borrow().len() as i32;
-    let w = view::add_site_row_widgets(pack, view::current_pal(), idx, &site);
+    let w = view::add_site_row_widgets(pack, view::current_pal(), idx, &site, manual_addr());
 
     // field: 0=name 1=listen_addr 2=upstream
     for (inp, field) in [(&w.name, 0), (&w.listen, 1), (&w.upstream, 2)] {
@@ -278,14 +336,22 @@ pub fn add_site(
         let v2 = v.clone_ref();
         let rm = site_rule_model.clone();
         let mut cb = cb.clone();
+        let open_btn = w.open_btn.clone();
         cb.set_callback(move |c| {
-            if let Some(e) = m.borrow_mut().iter_mut().find(|e| e.id == id) {
+            let enabled = {
+                let mut m = m.borrow_mut();
+                let Some(e) = m.iter_mut().find(|e| e.id == id) else {
+                    return;
+                };
                 if insecure {
                     e.site.insecure = c.is_checked();
                 } else {
                     e.site.enable = c.is_checked();
                 }
-            }
+                e.site.enable
+            };
+            // 没启用的站点根本没有本地端口，别让「打开」可点
+            set_open_enabled(&open_btn, enabled);
             select_site(&v2, &m, &rm, Some(id));
             focus_site_input(&m, id);
         });
@@ -311,8 +377,10 @@ pub fn add_site(
                 .find(|e| e.id == id)
                 .map(|e| e.site.listen_addr.clone());
             select_site(&v2, &m, &rm, Some(id));
-            if let Some(addr) = addr {
-                open_url(&format!("http://{addr}"));
+            match addr {
+                // 留空的地址要等启动时才分配，这时候还没得打开
+                Some(addr) if !addr.trim().is_empty() => open_url(&browser_url(&addr)),
+                _ => tracing::warn!("{}", t!("log.site_open_need_start")),
             }
         });
     }
@@ -365,15 +433,18 @@ pub fn add_site(
 
     model.borrow_mut().push(SiteRow {
         id,
-        site,
+        site: site.clone(),
         widget: w.row,
         inputs: [w.name, w.listen, w.upstream],
         enable: w.enable,
         insecure: w.insecure,
         rules_btn: w.rules_btn,
-        open_btn: w.open_btn,
+        open_btn: w.open_btn.clone(),
         del_btn: w.del_btn,
+        addr_hint: w.addr_hint,
     });
+    // 初始状态：没启用或没启动的站点「打开」不可点
+    set_open_enabled(&w.open_btn, site.enable);
 }
 
 /// 点了行的空白处之后，把光标送进「离鼠标最近的那列输入框」，落地就能直接打字。
@@ -387,6 +458,10 @@ fn focus_site_input(site_model: &SiteModel, id: u64) {
     let mut pick = e.inputs[0].clone();
     let mut best = i32::MAX;
     for inp in e.inputs.iter() {
+        // 自动模式下本地地址列是收起的，别把光标送进看不见的框
+        if !inp.visible() {
+            continue;
+        }
         let d = (px - (inp.x() + inp.w() / 2)).abs();
         if d < best {
             best = d;
@@ -401,11 +476,15 @@ fn site_set(model: &SiteModel, id: u64, field: usize, val: &str) {
     let Some(entry) = m.iter_mut().find(|e| e.id == id) else {
         return;
     };
-    let site = &mut entry.site;
     match field {
-        0 => site.name = val.to_string(),
-        1 => site.listen_addr = val.to_string(),
-        _ => site.upstream = val.to_string(),
+        0 => entry.site.name = val.to_string(),
+        1 => {
+            entry.site.listen_addr = val.to_string();
+            // 自动模式下这一格是灰字，手填了也要跟着显示
+            let text = view::addr_hint_text(val);
+            entry.addr_hint.clone().set_label(&text);
+        }
+        _ => entry.site.upstream = val.to_string(),
     }
 }
 
@@ -415,6 +494,47 @@ pub fn resize_site_pack(pack: &Pack, model: &SiteModel) {
     pack.set_size(view::SITE_ROW_W, n * (view::SITE_ROW_H + view::SITE_ROW_GAP));
     clamp_scroll(&pack, content_h(n, view::SITE_ROW_H, view::SITE_ROW_GAP));
     app::redraw();
+}
+
+/// 启动前把每个启用站点的本地地址落实成一个真能绑的地址：
+/// 留空 = 自动分配（127.0.0.1 + 系统挑的空闲端口，天然避开被保留的端口段），
+/// 手填了但此刻绑不上（被占用 / 被系统保留段占着）也自动换一个 ——
+/// 否则一个站点失败会让人以为整个功能坏了。改动写回模型和输入框，返回是否改过
+fn ensure_site_addrs(model: &SiteModel) -> bool {
+    let rows: Vec<(usize, String)> = model
+        .borrow()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.site.enable)
+        .map(|(idx, e)| (idx, e.site.listen_addr.clone()))
+        .collect();
+    let raw: Vec<String> = rows.iter().map(|(_, addr)| addr.clone()).collect();
+    let plan = plan_listen_addrs(&raw);
+    if plan.is_empty() {
+        return false;
+    }
+    let mut m = model.borrow_mut();
+    for (pos, addr, reason) in plan {
+        let Some(&(idx, _)) = rows.get(pos) else { continue };
+        let Some(e) = m.get_mut(idx) else { continue };
+        match reason {
+            None => tracing::info!("{}", t!("log.site_addr_auto", name = e.site.name, addr = addr)),
+            Some(reason) => tracing::warn!(
+                "{}",
+                t!(
+                    "log.site_addr_replaced",
+                    name = e.site.name,
+                    addr = e.site.listen_addr.trim(),
+                    reason = reason,
+                    new_addr = addr
+                )
+            ),
+        }
+        e.site.listen_addr = addr.clone();
+        e.inputs[1].clone().set_value(&addr);
+        e.addr_hint.clone().set_label(&view::addr_hint_text(&addr));
+    }
+    true
 }
 
 // ---- 站点内嵌规则：只显示「当前选中站点」的规则，编辑直接写回站点模型 ----
@@ -658,6 +778,23 @@ fn set_primary_enabled(b: &Button, on: bool) {
     }
 }
 
+/// 「打开」要同时满足两个条件：站点已启用、站点正在跑。
+///
+/// 本地端口是启动时才分配（或者启动时才发现手填的端口用不了被换掉），
+/// 没启动的时候打开的一定是过期地址，所以干脆让它不可点，并在 tooltip 里说明原因
+fn set_open_enabled(b: &fltk::button::Button, site_enable: bool) {
+    let running = SITES_RUNNING.with(|c| c.get());
+    set_enabled(b, site_enable && running);
+    let mut b = b.clone();
+    if !site_enable {
+        b.set_tooltip(&t!("site_open_need_enable"));
+    } else if !running {
+        b.set_tooltip(&t!("site_open_need_start"));
+    } else {
+        b.set_tooltip("");
+    }
+}
+
 /// 跑起来之后列表只读：边跑边改会让人以为改动已经生效，实际进程里还是旧配置。
 /// 停掉之后自动恢复可编辑（「打开」按钮不在此列 —— 站点在跑时正是用它）
 pub fn refresh_editability(
@@ -683,6 +820,7 @@ pub fn refresh_editability(
 
     // 本地镜像页：站点行 + 弹窗里的规则行
     set_enabled(&v.add_site_btn, !sites_on);
+    set_enabled(&v.manual_addr, !sites_on);
     set_primary_enabled(&v.site_save_btn, !sites_on);
     set_primary_enabled(&v.site_page_save_btn, !sites_on);
     set_enabled(&v.add_site_rule_btn, !sites_on);
@@ -693,6 +831,8 @@ pub fn refresh_editability(
         set_enabled(&e.enable, !sites_on);
         set_enabled(&e.insecure, !sites_on);
         set_enabled(&e.del_btn, !sites_on);
+        // 「打开」只看这个站点是否启用、是否在跑：没启用/没启动都没有可用的本地端口
+        set_open_enabled(&e.open_btn, e.site.enable);
         // 「配置」不锁：站点在跑时也能点开看看规则，只是弹窗里全都不可改
     }
     apply_site_rule_editable(site_rule_model);
@@ -957,7 +1097,19 @@ pub fn wire(
                 status.set_label(&t!("status_stopped"));
                 status.set_label_color(view::current_pal().subtext);
                 b.set_label(&t!("start"));
+                // 自动模式：端口是这次运行临时分配的，停下来就清掉，
+                // 免得列表里还挂着上次的端口、看着像下次也用它
+                if !manual_addr() {
+                    for e in site_model.borrow_mut().iter_mut() {
+                        e.site.listen_addr.clear();
+                        let mut inp = e.inputs[1].clone();
+                        inp.set_value("");
+                        e.addr_hint.clone().set_label(&view::addr_hint_text(""));
+                    }
+                }
             } else {
+                // 本地地址留空/不可用的先落实成可用端口，再拿结果去起监听
+                ensure_site_addrs(&site_model);
                 let enabled: Vec<Site> = site_model
                     .borrow()
                     .iter()
@@ -1009,9 +1161,27 @@ pub fn wire(
             config.proxy_rules = rules_of(&model);
             config.sites = sites_of(&site_model);
             config.auto_proxy = auto_proxy.is_checked();
+            config.manual_local_addr = manual_addr();
             config
         }
     });
+
+    // 「手动配置本地地址」开关：收起/展开本地地址列，状态存配置
+    {
+        let v2 = v.clone_ref();
+        let site_model = site_model.clone();
+        v.manual_addr.set_callback(move |c| {
+            let manual = c.is_checked();
+            apply_manual_addr(&v2, &site_model, manual);
+            let mut config = AppConfig::init().unwrap_or_default();
+            if config.manual_local_addr != manual {
+                config.manual_local_addr = manual;
+                if let Err(e) = config.save() {
+                    tracing::error!("{}", t!("log.save_pref_fail", e = e.to_string()));
+                }
+            }
+        });
+    }
 
     // 添加代理规则
     {
@@ -1046,9 +1216,8 @@ pub fn wire(
         v.add_site_btn.set_callback(move |_| {
             let mut site = Site::default();
             site.enable = true;
-            // 端口按已有条目递增，省得手动改
-            let n = site_model.borrow().len();
-            site.listen_addr = format!("127.0.0.1:{}", 8088 + n);
+            // 本地地址留空：启动时自动分配可用端口（不用再按序号硬编 8088+n）
+            site.listen_addr = String::new();
             add_site(&v2, &pack, &site_model, &site_rule_model, site);
             resize_site_pack(&pack, &site_model);
             scroll_to_end(&pack);
@@ -1119,25 +1288,30 @@ pub fn wire(
             let sites_slot = sites_slot.clone();
             let stats = stats.clone();
             btn.set_callback(move |_| {
-                let config = collect_config();
+                // 保存不碰本地地址：自动模式下留空就存空，端口等「启动」时再分配。
+                // 内存里的地址是这次运行已经绑上的，不能落盘 —— 否则下次启动会固定用那个端口
+                let mut config = collect_config();
+                let live: Vec<Site> = config.sites.iter().filter(|s| s.enable).cloned().collect();
+                if !manual_addr() {
+                    for s in &mut config.sites {
+                        s.listen_addr.clear();
+                    }
+                }
                 if let Err(e) = config.save() {
                     tracing::error!("{}", t!("log.save_fail", e = e.to_string()));
                     return;
                 }
                 tracing::info!("{}", t!("log.saved"));
-                let enabled: Vec<Site> =
-                    config.sites.iter().filter(|s| s.enable).cloned().collect();
                 let mut slot = sites_slot.borrow_mut();
                 let Some((tx, sig)) = slot.as_mut() else { return };
-                if *sig == sites_signature(&config) {
-                    let _ = tx.send(Command::SetSiteRules(enabled));
+                // 跟正在跑的实例比对用内存态（已绑定的端口），配置里自动模式是空的
+                let live_sig = sites_signature_of(&live);
+                if *sig == live_sig {
+                    let _ = tx.send(Command::SetSiteRules(live));
                 } else {
                     tracing::info!("{}", t!("log.addr_changed_restart"));
                     let _ = tx.send(Command::Shutdown);
-                    *slot = Some((
-                        daemon::spawn_sites(enabled, stats.clone()),
-                        sites_signature(&config),
-                    ));
+                    *slot = Some((daemon::spawn_sites(live, stats.clone()), live_sig));
                 }
             });
         };
@@ -1602,6 +1776,7 @@ pub fn apply_theme(
     v.col.clone().set_color(pal.bg);
     v.title_bar.clone().set_color(pal.bg);
     v.title.clone().set_label_color(pal.text);
+    v.version.clone().set_label_color(pal.subtext);
     // 卡片
     for c in [
         &v.header,
@@ -1806,10 +1981,17 @@ fn refresh_i18n(
             f.clone().set_label(&t!(key));
         }
     }
+    // 本地地址列的表头随「手动/自动」换文案，灰字也要按新语言重刷
+    view::set_addr_column(&v.site_col_header_frames, manual_addr());
+    refresh_addr_hints(site_model);
     v.add_site_btn.clone().set_label(&t!("add_site"));
+    v.manual_addr.clone().set_label(&t!("site_manual_addr"));
+    v.manual_addr.clone().set_tooltip(&t!("site_manual_addr_tip"));
     for e in site_model.borrow().iter() {
         e.rules_btn.clone().set_label(&t!("site_rule_cfg"));
         e.open_btn.clone().set_label(&t!("site_open"));
+        // tooltip 也是文案，换语言要重刷
+        set_open_enabled(&e.open_btn, e.site.enable);
         e.del_btn.clone().set_label(&t!("rule_delete"));
         e.insecure.clone().set_label(&t!("site_insecure"));
     }

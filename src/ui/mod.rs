@@ -74,6 +74,8 @@ pub fn run() -> anyhow::Result<()> {
     let sites_slot = controller::new_run_slot();
 
     let mut v = view::build(&config, pal);
+    // 站点行按「手动配地址 / 自动分配」两种列宽构建，建行之前先把模式定下来
+    controller::set_manual_addr(config.manual_local_addr);
 
     // 初始代理规则行
     for rule in config.proxy_rules.clone() {
