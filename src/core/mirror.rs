@@ -53,14 +53,22 @@ pub(crate) struct SiteCtx {
 }
 
 impl SiteCtx {
+    /// 按站点配置里的地址构造（只有测试用得上：真正起监听时地址是 bind 结果）
+    #[cfg(test)]
     pub(crate) fn new(site: &Site) -> Result<Self> {
+        Self::with_local(site, &crate::core::config::listen_spec(&site.listen_addr))
+    }
+
+    /// `local_addr` 是实际 bind 到的地址：本地地址留空时端口由系统分配，
+    /// 配置里没有真实端口，页面改写和日志都得用 bind 结果
+    pub(crate) fn with_local(site: &Site, local_addr: &str) -> Result<Self> {
         let (upstream_origin, upstream_host, https) = parse_upstream(&site.upstream)?;
         // 监听 0.0.0.0 时浏览器要用回环地址访问
-        let local_host = match site.listen_addr.rsplit_once(':') {
-            Some((host, port)) if host.is_empty() || host == "0.0.0.0" || host == "::" => {
+        let local_host = match local_addr.rsplit_once(':') {
+            Some((host, port)) if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" => {
                 format!("127.0.0.1:{port}")
             }
-            _ => site.listen_addr.clone(),
+            _ => local_addr.to_string(),
         };
         let tls = if https {
             Some(tls_config(site.insecure)?)

@@ -1,8 +1,8 @@
-use crate::core::config::{AppConfig, Rule, Site, SiteRule};
+use crate::core::config::{AppConfig, Rule, Site, SiteRule, listen_spec};
 use crate::core::mirror::{self, SiteCtx};
 use crate::core::route::{RouteEngine, RouteRule};
 use crate::core::stats::Stats;
-use anyhow::Context;
+use rust_i18n::t;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, mpsc};
@@ -46,6 +46,19 @@ pub fn spawn_sites(sites: Vec<Site>, stats: Arc<Stats>) -> mpsc::UnboundedSender
     tx
 }
 
+/// 监听失败的提示：光抛 `os error 10013` 没人看得懂。
+/// Windows 的 WSAEACCES(10013) 几乎都是端口落在 Hyper-V/WinNAT 的排除端口段里
+/// （`netsh interface ipv4 show excludedportrange protocol=tcp` 可查），
+/// WSAEADDRINUSE(10048) 是端口被别的进程占了 —— 两种情况给的建议不一样
+fn bind_fail(what: &str, addr: &str, e: &std::io::Error) -> anyhow::Error {
+    let msg = match e.raw_os_error() {
+        Some(10013) | Some(13) => t!("log.bind_denied", what = what, addr = addr).to_string(),
+        Some(10048) | Some(98) => t!("log.bind_in_use", what = what, addr = addr).to_string(),
+        _ => t!("log.bind_failed", what = what, addr = addr, e = e.to_string()).to_string(),
+    };
+    anyhow::anyhow!(msg)
+}
+
 fn to_route_rules(rules: &[Rule]) -> Vec<RouteRule> {
     rules
         .iter()
@@ -85,10 +98,17 @@ fn site_engine(site: &Site) -> Arc<RouteEngine> {
 
 /// 为一个镜像站点起监听；站点自己的 engine 决定哪些路径转本地
 async fn spawn_site(site: &Site, engine: Arc<RouteEngine>, stats: Arc<Stats>) -> anyhow::Result<()> {
-    let ctx = Arc::new(SiteCtx::new(site)?);
-    let listener = TcpListener::bind(&site.listen_addr)
+    let spec = listen_spec(&site.listen_addr);
+    let what = format!("{} [{}]", t!("tab_sites"), site.name);
+    let listener = TcpListener::bind(&spec)
         .await
-        .with_context(|| format!("镜像站点 [{}] 监听 {} 失败", site.name, site.listen_addr))?;
+        .map_err(|e| bind_fail(&what, &spec, &e))?;
+    // 本地地址留空时端口是系统分配的，真实入口以 bind 结果为准
+    let bound = match listener.local_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(_) => spec.clone(),
+    };
+    let ctx = Arc::new(SiteCtx::with_local(site, &bound)?);
     info!(
         "镜像站点 [{}] listening on {} → 页面来自 {}{}（{} 条转发规则）",
         ctx.name,
@@ -131,7 +151,7 @@ async fn run_proxy(
     });
     let listener = TcpListener::bind(&config.proxy_listen)
         .await
-        .with_context(|| format!("代理监听 {} 失败", config.proxy_listen))?;
+        .map_err(|e| bind_fail(&t!("tab_proxy"), &config.proxy_listen, &e))?;
     info!("SOCKS5/HTTP 代理 listening on {}", config.proxy_listen);
 
     loop {
@@ -172,10 +192,27 @@ async fn run_sites(
 
     // 监听地址 → engine：规则热更新时按地址找回对应站点的 engine
     let mut engines: Vec<(String, Arc<RouteEngine>)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for site in sites.iter().filter(|s| s.enable) {
         let engine = site_engine(site);
-        spawn_site(site, engine.clone(), stats.clone()).await?;
-        engines.push((site.listen_addr.clone(), engine));
+        match spawn_site(site, engine.clone(), stats.clone()).await {
+            Ok(()) => engines.push((site.listen_addr.clone(), engine)),
+            // 一个站点绑不上不该把其它站点一起带走
+            Err(e) => {
+                error!("{e:#}");
+                failed.push(site.name.clone());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        error!(
+            "{}",
+            t!(
+                "log.sites_partial_fail",
+                n = failed.len(),
+                names = failed.join(", ")
+            )
+        );
     }
     if engines.is_empty() {
         info!("没有启用的镜像站点");
