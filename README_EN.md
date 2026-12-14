@@ -113,6 +113,7 @@ The window has two tabs at the top. Settings and start/stop are fully separate; 
 
 Per-release details live in **[CHANGELOG.md](CHANGELOG.md)** (the release workflow copies the matching section into each GitHub Release):
 
+- **0.9.6**: the local address is now optional — Start picks a free port for you (avoiding the ranges Windows reserves for Hyper-V/WinNAT) and the list shows it in gray text; bind failures explain the real cause and one failing site no longer takes the others down; fixed the manual-address input being impossible to type into; "Open" is grayed out for disabled or not-yet-started sites; Save no longer writes the temporary port into the config; the title bar shows the version
 - **0.9.5**: the taskbar icon now changes colour on start / stop (when the exe matched a Start-menu shortcut, the button kept using the shortcut's static icon); GUI mode is single-instance now — launching it again just brings the existing window to the front
 - **0.9.3**: "Save changes" no longer makes the log pane flicker (while the dialog is open, log updates redraw the whole window)
 - **0.9.2**: the rules dialog closes only via ✕ now (clicking outside no longer throws away what you were editing), no more blinking when clicking inside the dialog, fixed the scrim turning into noise at 100% display scaling
