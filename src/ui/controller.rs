@@ -4,6 +4,7 @@ use crate::core::config::{
     AppConfig, Host, Rule, Site, SiteRule, listen_spec, plan_listen_addrs,
 };
 use crate::core::stats::Stats;
+use crate::core::update::{self, UpdateState};
 use crate::daemon::{self, Command};
 use crate::ui::view::{self, View};
 use rust_i18n::t;
@@ -30,6 +31,14 @@ thread_local! {
     static POPUP_SITE: Cell<u64> = Cell::new(0);
     /// 是否手动配置本地地址：false（默认）= 本地地址列收起，启动时自动分配端口
     static MANUAL_ADDR: Cell<bool> = Cell::new(false);
+    /// 上次渲染到更新图标上的内容：没变就不重刷，避免轮询时反复重绘
+    static UPDATE_RENDER_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 上次渲染到更新弹窗里的内容
+    static UPDATE_DIALOG_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 更新提示弹窗是否开着（和站点规则弹窗共用同一层蒙版）
+    static UPDATE_POPUP: Cell<bool> = const { Cell::new(false) };
+    /// 已经自动弹过窗的版本号：同一个版本只自动提示一次
+    static PROMPTED_VERSION: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// 一行规则：id 做稳定标识（删除后索引会错位，id 不会）
@@ -697,7 +706,11 @@ pub fn open_site_rules_popup(
     id: u64,
 ) {
     select_site(v, site_model, rule_model, Some(id));
+    // 与更新提示弹窗互斥：打开规则弹窗时收起更新弹窗，蒙版层留给规则弹窗
+    UPDATE_POPUP.with(|c| c.set(false));
+    v.update_root.clone().hide();
     v.overlay.clone().show();
+    v.rules_root.clone().show();
     // 首次显示之后 Scroll 才有真实高度，这时才轮到 pack 定尺寸
     v.rules_root.clone().layout();
     resize_site_rule_pack(&v.site_rule_pack, rule_model);
@@ -722,7 +735,7 @@ fn start_overlay_keepalive() {
         return;
     }
     app::add_timeout3(0.3, |h| {
-        if popup_site() == 0 {
+        if !overlay_open() {
             OVERLAY_KEEPALIVE.with(|c| c.set(false));
             return;
         }
@@ -751,8 +764,12 @@ fn focus_first_site_rule(rule_model: &SiteRuleModel, close_btn: &Button) {
 /// 关掉规则弹窗（点 ✕、切页签、删掉正在配置的站点）
 /// 不提供「点蒙版空白处关闭」：弹窗里有正在编辑的规则，误点外部就把窗关掉太容易丢数据
 pub fn close_site_rules_popup(v: &View) {
-    v.overlay.clone().hide();
+    v.rules_root.clone().hide();
     POPUP_SITE.with(|c| c.set(0));
+    // 更新弹窗还开着时蒙版层要留着
+    if !update_popup_open() {
+        v.overlay.clone().hide();
+    }
     app::redraw();
 }
 
@@ -1319,31 +1336,65 @@ pub fn wire(
         install(&mut dialog_save);
     }
 
-    // 关窗（✕ 按钮 / 任务栏右键关闭）：恢复系统代理后退出
-    {
-        let cleanup: Rc<dyn Fn()> = Rc::new({
-            let proxy_slot = proxy_slot.clone();
-            let auto_proxy = v.auto_proxy.clone();
-            move || {
-                // 只有代理模式真的起来过，才可能被我们改过系统代理
-                if proxy_slot.borrow().is_some() && auto_proxy.is_checked() {
-                    match sysproxy::disable() {
-                        Ok(()) => tracing::info!("{}", t!("log.sys_proxy_off")),
-                        Err(e) => tracing::error!("{}", t!("log.sys_proxy_off_fail", e = e.to_string())),
-                    }
+    // 关窗（✕ 按钮 / 任务栏右键关闭）与自动更新重启共用：恢复系统代理后退出
+    let cleanup: Rc<dyn Fn()> = Rc::new({
+        let proxy_slot = proxy_slot.clone();
+        let auto_proxy = v.auto_proxy.clone();
+        move || {
+            // 只有代理模式真的起来过，才可能被我们改过系统代理
+            if proxy_slot.borrow().is_some() && auto_proxy.is_checked() {
+                match sysproxy::disable() {
+                    Ok(()) => tracing::info!("{}", t!("log.sys_proxy_off")),
+                    Err(e) => tracing::error!("{}", t!("log.sys_proxy_off_fail", e = e.to_string())),
                 }
             }
-        });
+        }
+    });
+    {
         let c = cleanup.clone();
         v.close_btn.set_callback(move |_| {
             c();
             app::quit();
         });
+        let c = cleanup.clone();
         v.win.set_callback(move |_| {
-            cleanup();
+            c();
             app::quit();
         });
     }
+
+    // 标题栏更新图标：有新版本时弹出提示窗，其余情况手动检查一次
+    {
+        let v2 = v.clone_ref();
+        v.update_btn.clone().set_callback(move |_| match update::snapshot() {
+            UpdateState::Available { .. } | UpdateState::DownloadFailed { .. } => {
+                if !update_popup_open() {
+                    open_update_dialog(&v2);
+                }
+            }
+            state if state.busy() => {}
+            _ => update::check_async(true),
+        });
+    }
+    // 更新提示弹窗：立即更新 / 稍后 / ✕
+    {
+        v.update_now_btn.clone().set_callback(|_| match update::snapshot() {
+            UpdateState::Available { tag, version }
+            | UpdateState::DownloadFailed { tag, version, .. } => {
+                update::download_async(tag, version);
+            }
+            _ => {}
+        });
+        let v2 = v.clone_ref();
+        v.update_later_btn
+            .clone()
+            .set_callback(move |_| close_update_dialog(&v2));
+        let v2 = v.clone_ref();
+        v.update_close_btn
+            .clone()
+            .set_callback(move |_| close_update_dialog(&v2));
+    }
+    start_update_watch(v, cleanup);
 
     // GitHub 按钮：用系统默认浏览器打开仓库主页
     v.gh_btn.clone().set_callback(|_| open_url(env!("CARGO_PKG_REPOSITORY")));
@@ -1408,6 +1459,262 @@ pub fn wire(
     }
 }
 
+/// 蒙版层是否开着（站点规则弹窗或更新提示弹窗）
+pub fn overlay_open() -> bool {
+    popup_site() != 0 || UPDATE_POPUP.with(|c| c.get())
+}
+
+/// 更新提示弹窗是否开着
+pub fn update_popup_open() -> bool {
+    UPDATE_POPUP.with(|c| c.get())
+}
+
+/// 弹出「发现新版本」提示窗（复用蒙版层，与站点规则弹窗互斥）
+pub fn open_update_dialog(v: &View) {
+    if popup_site() != 0 {
+        close_site_rules_popup(v);
+    }
+    UPDATE_POPUP.with(|c| c.set(true));
+    v.rules_root.clone().hide();
+    v.overlay.clone().show();
+    v.update_root.clone().show();
+    UPDATE_DIALOG_KEY.with(|k| k.borrow_mut().clear());
+    render_update_ui(v);
+    start_overlay_keepalive();
+    app::redraw();
+}
+
+/// 关掉更新提示弹窗（「稍后」/ ✕）
+pub fn close_update_dialog(v: &View) {
+    if !UPDATE_POPUP.with(|c| c.get()) {
+        return;
+    }
+    UPDATE_POPUP.with(|c| c.set(false));
+    v.update_root.clone().hide();
+    if popup_site() == 0 {
+        v.overlay.clone().hide();
+    } else {
+        v.rules_root.clone().show();
+    }
+    app::redraw();
+}
+
+/// 更新图标的 tooltip 文案
+fn update_tooltip(state: &UpdateState) -> String {
+    match state {
+        UpdateState::Checking => t!("update_checking").to_string(),
+        UpdateState::UpToDate => {
+            t!("update_tooltip_uptodate", version = update::CURRENT_VERSION).to_string()
+        }
+        UpdateState::Available { version, .. } | UpdateState::DownloadFailed { version, .. } => {
+            t!("update_tooltip_available", version = version.as_str()).to_string()
+        }
+        UpdateState::Downloading { version, .. } => {
+            t!("update_tooltip_downloading", version = version.as_str()).to_string()
+        }
+        UpdateState::Ready { .. } => t!("update_tooltip_installing").to_string(),
+        UpdateState::Failed { message } => message.clone(),
+        UpdateState::Idle => t!("update_tooltip_check").to_string(),
+    }
+}
+
+/// 下载进度文案：知道总大小就显示百分比和已下载/总大小；收到数据但不知道总大小说「正在下载…」；
+/// 还没收到响应头时说「正在连接下载服务器…」，避免看起来像卡住或进度倒退
+fn update_progress_text(got: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => {
+            let pct = (got.min(total) * 100 / total) as u32;
+            let got_s = format_bytes(got);
+            let total_s = format_bytes(total);
+            t!(
+                "update_downloading",
+                pct = pct,
+                got = got_s.as_str(),
+                total = total_s.as_str()
+            )
+            .to_string()
+        }
+        _ if got > 0 => t!("update_downloading_unknown").to_string(),
+        _ => t!("update_downloading_connecting").to_string(),
+    }
+}
+
+/// 字节数转可读文本（B / KB / MB）
+fn format_bytes(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let v = n as f64;
+    if v >= MB {
+        format!("{:.1} MB", v / MB)
+    } else if v >= KB {
+        format!("{:.0} KB", v / KB)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// 按当前更新状态刷标题栏图标和（开着的）提示弹窗；内容没变时跳过重绘
+fn render_update_ui(v: &View) {
+    let state = update::snapshot();
+    let highlight = matches!(
+        state,
+        UpdateState::Available { .. }
+            | UpdateState::DownloadFailed { .. }
+            | UpdateState::Downloading { .. }
+            | UpdateState::Ready { .. }
+    );
+    let tooltip = update_tooltip(&state);
+    let icon_key = format!("{}|{highlight}|{tooltip}", &*rust_i18n::locale());
+    let icon_changed = UPDATE_RENDER_KEY.with(|k| {
+        let mut k = k.borrow_mut();
+        if *k == icon_key {
+            false
+        } else {
+            *k = icon_key.clone();
+            true
+        }
+    });
+    if icon_changed {
+        view::set_update_highlight(highlight);
+        let mut b = v.update_btn.clone();
+        b.set_tooltip(&tooltip);
+        b.redraw();
+    }
+    // 发现新版本：同一个版本只自动弹一次窗（点「稍后」关掉后靠标题栏图标再打开）
+    if let UpdateState::Available { version, .. } = &state {
+        let first = PROMPTED_VERSION.with(|p| {
+            let mut p = p.borrow_mut();
+            if *p == *version {
+                false
+            } else {
+                *p = version.clone();
+                true
+            }
+        });
+        if first && !update_popup_open() {
+            open_update_dialog(v);
+            return;
+        }
+    }
+    if update_popup_open() {
+        render_update_dialog(v, &state);
+    }
+}
+
+/// 更新弹窗里的动态内容（标题 / 说明 / 进度 / 按钮状态）
+fn render_update_dialog(v: &View, state: &UpdateState) {
+    let pal = view::current_pal();
+    let version = match state {
+        UpdateState::Available { version, .. }
+        | UpdateState::DownloadFailed { version, .. }
+        | UpdateState::Downloading { version, .. }
+        | UpdateState::Ready { version } => version.as_str(),
+        _ => "",
+    };
+    let title = t!("update_dialog_title", version = version).to_string();
+    let msg = t!(
+        "update_dialog_msg",
+        current = update::CURRENT_VERSION,
+        version = version
+    )
+    .to_string();
+    let (status, status_color) = match state {
+        UpdateState::Available { .. } => (t!("update_dialog_ready").to_string(), pal.subtext),
+        UpdateState::Downloading { got, total, .. } => {
+            (update_progress_text(*got, *total), pal.accent)
+        }
+        UpdateState::Ready { .. } => (t!("update_installing").to_string(), pal.accent),
+        UpdateState::DownloadFailed { message, .. } => (
+            t!("update_download_fail_short", e = message.as_str()).to_string(),
+            pal.danger,
+        ),
+        UpdateState::Failed { message } => (message.clone(), pal.danger),
+        _ => (String::new(), pal.subtext),
+    };
+    let retry = matches!(state, UpdateState::DownloadFailed { .. });
+    let now_label = if retry {
+        t!("update_retry")
+    } else {
+        t!("update_now")
+    }
+    .to_string();
+    // 下载中 / 等待重启 / 重启失败时不允许关闭或重试，避免半途打断
+    let busy = state.busy() || matches!(state, UpdateState::Failed { .. });
+    let downloading = matches!(state, UpdateState::Downloading { .. });
+    // 进度条比例：未下载时为 -2（不画），刚发起还没响应头为 -3（只画轨道），
+    // 收到数据但总量未知为 -1（滑动动画），已知为 0..=1
+    let frac = match state {
+        UpdateState::Downloading { got, total, .. } => match total {
+            Some(total) if *total > 0 => (*got as f32 / *total as f32).clamp(0.0, 1.0),
+            _ if *got > 0 => -1.0,
+            _ => -3.0,
+        },
+        _ => -2.0,
+    };
+    let key = format!(
+        "{}|{title}|{msg}|{status}|{status_color:?}|{now_label}|{busy}",
+        &*rust_i18n::locale()
+    );
+    let changed = UPDATE_DIALOG_KEY.with(|k| {
+        let mut k = k.borrow_mut();
+        if *k == key {
+            false
+        } else {
+            *k = key.clone();
+            true
+        }
+    });
+    if changed {
+        v.update_title.clone().set_label(&title);
+        v.update_msg.clone().set_label(&msg);
+        {
+            let mut s = v.update_status.clone();
+            s.set_label(&status);
+            s.set_label_color(status_color);
+        }
+        v.update_now_btn.clone().set_label(&now_label);
+        set_primary_enabled(&v.update_now_btn, !busy);
+        set_enabled(&v.update_later_btn, !busy);
+        set_enabled(&v.update_close_btn, !busy);
+    }
+    if changed || downloading {
+        view::set_update_progress(frac);
+        v.update_progress.clone().redraw();
+    }
+}
+
+/// 主题 / 语言切换后强制重刷更新图标与弹窗（配色和文案都跟着变）
+pub fn refresh_update_btn(v: &View) {
+    UPDATE_RENDER_KEY.with(|k| k.borrow_mut().clear());
+    UPDATE_DIALOG_KEY.with(|k| k.borrow_mut().clear());
+    render_update_ui(v);
+}
+
+/// 更新状态轮询：刷新图标和弹窗；下载并替换完成后恢复系统代理、启动新版本并退出当前进程
+pub fn start_update_watch(v: &View, cleanup: Rc<dyn Fn()>) {
+    let v2 = v.clone_ref();
+    app::add_timeout3(0.3, move |h| {
+        render_update_ui(&v2);
+        if let Some(version) = update::take_ready() {
+            tracing::info!("{}", t!("log.update_restarting", version = version));
+            cleanup();
+            // 旧进程还没退出就要拉起新进程，先放掉单实例互斥量，否则新进程会把自己当第二实例退出
+            crate::libs::single_instance::release();
+            if let Err(e) = update::spawn_restarted() {
+                // 新进程没起来：当前进程继续跑，把互斥量拿回来
+                crate::libs::single_instance::activate_existing();
+                let message = format!("{e:#}");
+                tracing::error!("{}", t!("log.update_restart_fail", e = message));
+                update::mark_failed(message);
+            } else {
+                app::quit();
+                return;
+            }
+        }
+        app::repeat_timeout3(0.3, h);
+    });
+}
+
 /// 输入框光标闪烁（FLTK 光标设计上不闪，自己实现）
 /// 注意：三处输入框都要收进来 —— 代理页监听/规则行、站点行、站点规则行，
 /// 漏掉哪一处，那一处的光标就一直是根不动的实线
@@ -1430,7 +1737,7 @@ pub fn start_cursor_blink(
         // —— 频率对不上，看到的就是整框一亮一暗地闪。
         // 所以这时卡片外的输入框只把光标藏成背景色（不 redraw，跟着整窗重绘生效），
         // 卡片内的规则行照常闪：它们重绘落在白卡上，不留痕迹
-        let popup_open = popup_site() != 0;
+        let popup_open = overlay_open();
         // can_redraw=false：弹窗开着且这个输入框在卡片外，只藏光标、不重绘
         let blink = |mut inp: Input, can_redraw: bool| {
             let focused = inp.as_widget_ptr() as usize == fp;
@@ -1800,7 +2107,21 @@ pub fn apply_theme(
         rc.set_color(pal.card);
         rc.set_label_color(pal.subtext);
         rc.redraw();
-    }    for c in [&v.page_proxy, &v.page_site] {
+    }
+    // 更新提示弹窗（与规则弹窗共用蒙版层）
+    v.update_root.clone().set_color(pal.card);
+    v.update_title.clone().set_label_color(pal.text);
+    v.update_msg.clone().set_label_color(pal.text);
+    v.update_status.clone().set_label_color(pal.subtext);
+    {
+        let mut rc = v.update_close_btn.clone();
+        rc.set_color(pal.card);
+        rc.set_label_color(pal.subtext);
+        rc.redraw();
+    }
+    view::style_ghost_btn(&mut v.update_later_btn.clone(), pal);
+    view::style_primary_btn(&mut v.update_now_btn.clone(), pal);
+    v.update_progress.clone().redraw();    for c in [&v.page_proxy, &v.page_site] {
         c.clone().set_color(pal.bg);
     }
     // 状态灯颜色跟随各自的运行状态
@@ -1815,7 +2136,7 @@ pub fn apply_theme(
         pal.subtext
     });
     // 标题栏按钮恢复常态色（hover 配色事件里现读 current_pal，不用管）
-    for b in [&v.min_btn, &v.close_btn, &v.gh_btn] {
+    for b in [&v.min_btn, &v.close_btn, &v.gh_btn, &v.update_btn] {
         let mut b = b.clone();
         b.set_color(pal.bg);
         b.set_label_color(pal.subtext);
@@ -1829,6 +2150,7 @@ pub fn apply_theme(
     v.seg.clone().set_color(pal.seg_bg);
     view::refresh_theme_btns(&mut v.theme_btns.clone(), sel, pal);
     view::style_ghost_btn(&mut v.lang_btn.clone(), pal);
+    refresh_update_btn(v);
     // 统计栏
     for f in &v.stats {
         f.clone().set_label_color(pal.subtext);
@@ -2021,6 +2343,7 @@ fn refresh_i18n(
     }
     view::refresh_theme_btns(&mut v.theme_btns.clone(), view::current_theme_sel(), view::current_pal());
     v.lang_btn.clone().set_label(&t!("lang_switch"));
+    refresh_update_btn(v);
     // 统计栏
     let stats = [(&v.stats[0], "stats_active", format!("{}", s.active)), (&v.stats[1], "stats_total", format!("{}", s.total))];
     for (f, key, val) in stats {

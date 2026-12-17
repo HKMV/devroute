@@ -44,6 +44,9 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() -> anyhow::Result<()> {
+    // 自动更新重启：等旧进程退出（单实例互斥量要等它释放）并清掉旧 exe 残留
+    core::update::prepare_startup();
+
     let headless = std::env::args().any(|a| a == "--headless");
 
     // 界面模式只允许一个实例：第二次启动把已经在跑的窗口叫到前台就退出。

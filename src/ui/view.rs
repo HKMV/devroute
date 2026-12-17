@@ -13,6 +13,61 @@ use std::cell::Cell;
 thread_local! {
     static CURRENT_PAL: Cell<Palette> = Cell::new(palette(false));
     static THEME_SEL: Cell<usize> = Cell::new(0);
+    /// 更新图标是否高亮（发现新版本 / 下载中 / 等待重启）
+    static UPDATE_HIGHLIGHT: Cell<bool> = Cell::new(false);
+    /// 下载进度条比例：0..=1 为已知进度，-1 为总量未知（滑动动画），-2 为未在下载（不画），-3 为刚发起还没收到响应（只画轨道）
+    static UPDATE_PROGRESS: Cell<f32> = const { Cell::new(-2.0) };
+}
+
+/// 更新图标高亮开关（由逻辑层按更新状态设置）
+pub fn set_update_highlight(on: bool) {
+    UPDATE_HIGHLIGHT.with(|c| c.set(on));
+}
+
+/// 下载进度比例：0..=1 已知进度；-1 总量未知（滑动动画）；-2 未在下载（不绘制）；-3 连接中（只画轨道）
+pub fn set_update_progress(frac: f32) {
+    UPDATE_PROGRESS.with(|c| c.set(frac));
+}
+
+/// 进度条框体：圆角轨道 + 主色进度填充（总量未知时画一段往返滑动的色块）
+pub fn draw_update_progress(x: i32, y: i32, w: i32, h: i32, _c: Color) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let frac = UPDATE_PROGRESS.with(|c| c.get());
+    // -2：没在下载，什么都不画
+    if (-2.5..=-1.5).contains(&frac) {
+        return;
+    }
+    let pal = current_pal();
+    let r = h / 2;
+    fltk::draw::set_draw_color(pal.seg_bg);
+    fltk::draw::draw_rounded_rectf(x, y, w, h, r);
+    if frac < -1.5 {
+        // 刚发起下载、还没拿到响应头：只画空轨道，不画会跳动的进度块，
+        // 否则会被当成「已经下了一截，然后又从头开始」
+        return;
+    }
+    if frac < 0.0 {
+        // 已经收到数据但不知道总大小（chunked）：一段高亮块来回滑动，表明还在下载而不是卡住了
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f32();
+        let chunk = ((w as f32) * 0.28).clamp(h as f32, w as f32) as i32;
+        let span = (w - chunk).max(0) as f32;
+        let phase = (now / 1.2).fract();
+        let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+        let fx = x + (span * t).round() as i32;
+        fltk::draw::set_draw_color(pal.accent);
+        fltk::draw::draw_rounded_rectf(fx, y, chunk, h, r.min(chunk / 2).max(1));
+    } else {
+        let fw = ((w as f32) * frac.clamp(0.0, 1.0)).round() as i32;
+        if fw > 0 {
+            fltk::draw::set_draw_color(pal.accent);
+            fltk::draw::draw_rounded_rectf(x, y, fw, h, r.min(fw / 2).max(1));
+        }
+    }
 }
 
 /// 当前配色（事件回调里现读，支持运行中切换主题）
@@ -64,6 +119,10 @@ pub const SITE_RULE_ROW_W: i32 = SITE_RULE_ROW_CONTENT_W + 10;
 /// 保证表格正好铺满卡片；高固定，切站点时弹窗不跳
 pub const DIALOG_W: i32 = SITE_RULE_ROW_W + 8 + 16 + 24;
 pub const DIALOG_H: i32 = 380;
+
+/// 「发现新版本」弹窗尺寸：比规则弹窗小一圈，居中浮在蒙版上
+pub const UPDATE_DIALOG_W: i32 = 460;
+pub const UPDATE_DIALOG_H: i32 = 240;
 
 /// 主窗口尺寸：宽度要容下最宽的站点行（6 列 + 三个行按钮）且留出滚动条空间
 pub const WIN_W: i32 = 860;
@@ -295,6 +354,8 @@ pub struct View {
     pub seg: Flex,
     pub theme_btns: Vec<Button>,
     pub lang_btn: Button,
+    /// 更新按钮：启动自动检查 GitHub Release，有新版本时点击下载替换并重启
+    pub update_btn: Button,
     /// 页面容器：代理页和站点页绝对定位叠放，靠 hide/show 切换
     pub page_area: Group,
     pub page_proxy: Flex,
@@ -343,6 +404,16 @@ pub struct View {
     pub site_rule_pack: Pack,
     pub add_site_rule_btn: Button,
     pub site_save_btn: Button,
+    // ---- 更新提示弹窗（与站点规则弹窗共用同一层蒙版，二者互斥显示） ----
+    pub update_root: Flex,
+    pub update_title: Frame,
+    pub update_close_btn: Button,
+    pub update_msg: Frame,
+    pub update_status: Frame,
+    /// 下载进度条（仅下载中显示，固定占位避免弹窗跳动）
+    pub update_progress: Frame,
+    pub update_now_btn: Button,
+    pub update_later_btn: Button,
     // ---- 两页共用 ----
     pub stats_card: Flex,
     pub stats: [Frame; 4],
@@ -371,6 +442,7 @@ impl View {
             seg: self.seg.clone(),
             theme_btns: self.theme_btns.clone(),
             lang_btn: self.lang_btn.clone(),
+            update_btn: self.update_btn.clone(),
             page_area: self.page_area.clone(),
             page_proxy: self.page_proxy.clone(),
             page_site: self.page_site.clone(),
@@ -412,6 +484,14 @@ impl View {
             site_rule_pack: self.site_rule_pack.clone(),
             add_site_rule_btn: self.add_site_rule_btn.clone(),
             site_save_btn: self.site_save_btn.clone(),
+            update_root: self.update_root.clone(),
+            update_title: self.update_title.clone(),
+            update_close_btn: self.update_close_btn.clone(),
+            update_msg: self.update_msg.clone(),
+            update_status: self.update_status.clone(),
+            update_progress: self.update_progress.clone(),
+            update_now_btn: self.update_now_btn.clone(),
+            update_later_btn: self.update_later_btn.clone(),
             stats_card: self.stats_card.clone(),
             stats: self.stats.clone(),
             log_card: self.log_card.clone(),
@@ -437,14 +517,17 @@ pub fn theme_index(config: &AppConfig) -> usize {
 /// GitHub 标记（simple-icons 的 24×24 路径），随主题配色重新填充
 const GITHUB_MARK: &str = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
 
+/// 检查更新图标（Material Icons 的 refresh 路径），随主题配色重新填充
+const UPDATE_MARK: &str = "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
+
 /// 图标在按钮里的边长（逻辑像素）：和 `—`/`✕` 的视觉高度对齐
 const GH_ICON: i32 = 15;
 
-/// 生成指定颜色的 GitHub 图标（fltk 1.5 没有 svg feature，但 SvgImage 本身可用）
+/// 生成指定颜色的图标（fltk 1.5 没有 svg feature，但 SvgImage 本身可用）
 /// 必须 scale 到目标尺寸：不带 svg feature 时 `draw(x, y, w, h)` 不会缩放，会按原始 24 单位画并裁掉
-fn github_icon(color: Color) -> Option<fltk::image::SvgImage> {
+fn icon_svg(mark: &str, color: Color) -> Option<fltk::image::SvgImage> {
     let svg = format!(
-        r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="{}" d="{GITHUB_MARK}"/></svg>"#,
+        r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="{}" d="{mark}"/></svg>"#,
         color.to_hex_str()
     );
     let mut img = fltk::image::SvgImage::from_data(&svg).ok()?;
@@ -452,7 +535,7 @@ fn github_icon(color: Color) -> Option<fltk::image::SvgImage> {
     Some(img)
 }
 
-/// GitHub 图标缓存：自绘时按当前配色取用，换主题后自动重新生成。
+/// 图标缓存：自绘时按当前配色取用，换主题后自动重新生成。
 /// `(生成图标用的颜色, 图标)` —— 颜色不同说明主题变了，得重画一份新的
 type IconSlot = std::cell::RefCell<(Color, Option<fltk::image::SvgImage>)>;
 type IconCache = std::rc::Rc<IconSlot>;
@@ -460,20 +543,35 @@ type IconCache = std::rc::Rc<IconSlot>;
 /// 图标按钮自己画：底板 + 正中的图标。
 /// 不用 widget 自带的 image：FLTK 把「图 + 空标签」当成图上文下整体居中，图标会被顶到
 /// 上半格；而且这条绘制路径还会在按钮上方留下残影。
-fn draw_icon_btn(b: &mut Button, cache: &IconSlot) {
+fn draw_icon(b: &mut Button, cache: &IconSlot, mark: &str, fg: Color) {
     let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
     fltk::draw::draw_box(b.frame(), x, y, w, h, b.color());
     let mut slot = cache.borrow_mut();
-    let fg = current_pal().subtext;
     if slot.0 != fg || slot.1.is_none() {
         slot.0 = fg;
-        slot.1 = github_icon(fg);
+        slot.1 = icon_svg(mark, fg);
     }
     if let Some(img) = slot.1.as_mut() {
         // +1 再除：向上取整半像素，和右边 `—`/`✕` 的视觉中线对齐
         let (ix, iy) = (x + (w - GH_ICON) / 2, y + (h - GH_ICON + 1) / 2);
         img.draw(ix, iy, GH_ICON, GH_ICON);
     }
+}
+
+fn draw_icon_btn(b: &mut Button, cache: &IconSlot) {
+    let fg = current_pal().subtext;
+    draw_icon(b, cache, GITHUB_MARK, fg);
+}
+
+/// 更新图标：平时灰图标，发现新版本 / 下载中 / 等待重启时换主色提醒
+fn draw_update_icon_btn(b: &mut Button, cache: &IconSlot) {
+    let pal = current_pal();
+    let fg = if UPDATE_HIGHLIGHT.with(|c| c.get()) {
+        pal.accent
+    } else {
+        pal.subtext
+    };
+    draw_icon(b, cache, UPDATE_MARK, fg);
 }
 
 /// 标题栏按钮：ghost 静止态 + hover 变色（重写 handle 实现，点击转发给 callback）
@@ -715,6 +813,12 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     version.set_label_color(pal.subtext);
     version.set_align(Align::Right | Align::Inside);
     title_bar.fixed(&version, 60);
+    // 检查更新：版本号旁边的图标按钮（启动后自动检查一次，有新版本时弹窗提示）
+    let mut update_btn = chrome_btn("", false);
+    update_btn.set_tooltip(&t!("update_tooltip_check"));
+    let update_cache: IconCache = std::rc::Rc::new(std::cell::RefCell::new((Color::Black, None)));
+    update_btn.draw(move |b| draw_update_icon_btn(b, &update_cache));
+    title_bar.fixed(&update_btn, 32);
     // GitHub 仓库：图标按钮（地址取自 Cargo.toml 的 repository），点击用系统浏览器打开
     let mut gh_btn = chrome_btn("", false);
     gh_btn.set_tooltip(env!("CARGO_PKG_REPOSITORY"));
@@ -1028,6 +1132,59 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     site_rules_card.end();
     rules_root.end();
 
+    // ---- 发现新版本弹窗：叠在同一层蒙版上的第二张卡片（与规则弹窗互斥显示） ----
+    let (uw, uh) = (UPDATE_DIALOG_W, UPDATE_DIALOG_H);
+    let mut update_root = Flex::new((WIN_W - uw) / 2, (WIN_H - uh) / 2, uw, uh, None).column();
+    update_root.set_frame(FrameType::OvalBox); // 圆角填充 + 1px 描边
+    update_root.set_color(pal.card);
+    // 左右 20 / 上下 16 的内边距，子块之间 10 的间距：文字不再贴着卡片边
+    update_root.set_margins(20, 16, 20, 16);
+    update_root.set_pad(10);
+    update_root.begin();
+    let mut update_head = Flex::default().row();
+    update_head.set_frame(FrameType::NoBox);
+    update_head.set_color(pal.card);
+    update_head.set_pad(0);
+    let update_title = caption(&t!("update_dialog_title", version = ""), pal);
+    let mut update_close_btn = Button::default().with_label("✕");
+    style_ghost_btn(&mut update_close_btn, pal);
+    update_head.fixed(&update_close_btn, 32);
+    update_head.end();
+    update_root.fixed(&update_head, 32);
+    update_root.begin();
+    // 正文：固定两行（文案里带换行），行高留够不挤在一起
+    let mut update_msg = Frame::default();
+    update_msg.set_label_color(pal.text);
+    update_msg.set_label_size(13);
+    update_msg.set_align(Align::Left | Align::Inside | Align::Wrap);
+    update_root.fixed(&update_msg, 46);
+    // 状态行：次要字号，允许换行（错误信息可能较长）
+    let mut update_status = Frame::default();
+    update_status.set_label_color(pal.subtext);
+    update_status.set_label_size(12);
+    update_status.set_align(Align::Left | Align::Inside | Align::Wrap);
+    update_root.fixed(&update_status, 32);
+    // 进度条：始终占位，只在下载中由逻辑层设置比例后才会画出来
+    let mut update_progress = Frame::default();
+    update_progress.set_frame(FrameType::GtkUpBox); // 已被重写成「圆角轨道 + 主色进度」
+    update_root.fixed(&update_progress, 8);
+    Frame::default(); // 弹性填充
+    let mut update_bar = Flex::default().row();
+    update_bar.set_frame(FrameType::NoBox);
+    update_bar.set_color(pal.card);
+    update_bar.set_pad(8);
+    Frame::default(); // 弹性填充，把按钮推到右侧
+    let mut update_later_btn = Button::default().with_label(&t!("update_later"));
+    style_ghost_btn(&mut update_later_btn, pal);
+    update_bar.fixed(&update_later_btn, 84);
+    let mut update_now_btn = Button::default().with_label(&t!("update_now"));
+    style_primary_btn(&mut update_now_btn, pal);
+    update_bar.fixed(&update_now_btn, 96);
+    update_bar.end();
+    update_root.fixed(&update_bar, 32);
+    update_root.end();
+    update_root.hide();
+
     overlay.end();
     overlay.hide();
     win.end();
@@ -1045,6 +1202,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
         seg,
         theme_btns,
         lang_btn,
+        update_btn,
         page_area,
         page_proxy,
         page_site,
@@ -1086,6 +1244,14 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
         site_rule_pack,
         add_site_rule_btn,
         site_save_btn,
+        update_root,
+        update_title,
+        update_close_btn,
+        update_msg,
+        update_status,
+        update_progress,
+        update_now_btn,
+        update_later_btn,
         stats_card,
         stats,
         log_card,

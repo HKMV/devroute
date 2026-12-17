@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "devroute"
-version = "0.9.7"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "dark-light",

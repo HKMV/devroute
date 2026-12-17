@@ -1,7 +1,7 @@
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 /// 首个实例的互斥量句柄，留着不放，进程退出时由系统回收
-static INSTANCE_GUARD: OnceLock<isize> = OnceLock::new();
+static INSTANCE_GUARD: Mutex<Option<isize>> = Mutex::new(None);
 
 /// 同一份 exe 只允许一个界面实例。
 ///
@@ -91,7 +91,9 @@ pub fn activate_existing() -> bool {
         let handle = CreateMutexW(core::ptr::null(), 0, name.as_ptr());
         // 拿不到互斥量就当没有别的实例，别为了这个把启动拦下来
         if handle == 0 || GetLastError() != ERROR_ALREADY_EXISTS {
-            let _ = INSTANCE_GUARD.set(handle);
+            if let Ok(mut guard) = INSTANCE_GUARD.lock() {
+                *guard = Some(handle);
+            }
             return false;
         }
         CloseHandle(handle);
@@ -111,6 +113,29 @@ pub fn activate_existing() -> bool {
         true
     }
 }
+
+/// 自动更新重启前先放掉单实例互斥量。
+///
+/// 旧进程要等新进程起来之后才退出，如果不先放掉，新进程会被自己拦成「第二实例」
+/// 直接退出，更新完就变成没有窗口了。
+#[cfg(target_os = "windows")]
+pub fn release() {
+    #[link(name = "kernel32")]
+    unsafe extern "C" {
+        fn CloseHandle(h: isize) -> i32;
+    }
+    if let Ok(mut guard) = INSTANCE_GUARD.lock() {
+        if let Some(h) = guard.take() {
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// 非 Windows 平台没有互斥量，无需处理
+#[cfg(not(target_os = "windows"))]
+pub fn release() {}
 
 /// 非 Windows 平台没有互斥量和窗口枚举，恒返回「没有别的实例」
 #[cfg(not(target_os = "windows"))]

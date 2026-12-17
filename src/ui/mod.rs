@@ -30,6 +30,8 @@ pub fn apply_global_style(dark: bool) -> view::Palette {
     app::set_frame_type_cb(FrameType::ShadowBox, view::draw_mask, 0, 0, 0, 0);
     app::set_frame_type_cb(FrameType::OvalBox, view::draw_dialog_card, 0, 0, 0, 0);
     app::set_frame_type_cb(FrameType::DownBox, view::draw_flat_round_small, 1, 1, 2, 2);
+    // GtkUpBox=更新弹窗的下载进度条（圆角轨道 + 主色填充）
+    app::set_frame_type_cb(FrameType::GtkUpBox, view::draw_update_progress, 0, 0, 0, 0);
     app::set_font_size(14);
     // 注意：不要全局 set_visible_focus(false)，否则输入框光标不闪；
     // 焦点框在各按钮上单独关闭
@@ -125,6 +127,8 @@ pub fn run() -> anyhow::Result<()> {
 
     v.win.show();
     view::platform_window_fixups(&v.win);
+    // 启动后自动检查 GitHub Release 是否有新版本（后台线程，不阻塞界面）
+    app::add_timeout3(1.0, |_| crate::core::update::check_async(false));
 
     // 截图脚本用：DEVROUTE_UI_POPUP=<站点序号> 启动就展开该站点的规则弹窗（普通运行不受影响）
     if let Some(idx) = std::env::var("DEVROUTE_UI_POPUP")
@@ -213,7 +217,7 @@ pub fn run() -> anyhow::Result<()> {
             // 弹窗开着时日志区在蒙版下面：只重绘日志区会在蒙版上戳个洞
             // （那块地方跳回原亮度，等 0.3s 的整窗重绘才盖回去，看起来就是闪一下）。
             // 把这次 damage 提升成整窗，蒙版和卡片跟着一起重画
-            if controller::popup_site() != 0 {
+            if controller::overlay_open() {
                 app::redraw();
             }
         }
