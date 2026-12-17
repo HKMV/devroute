@@ -619,22 +619,69 @@ fn chrome_btn(label: &str, danger_hover: bool) -> Button {
 }
 
 /// 无边框窗口的拖动条：按下记位置，拖动移动窗口
+///
+/// 位移按物理像素算，不用 FLTK 的根坐标：那是逻辑值，跨不同 DPI 的显示器时换算基准
+/// 会跟着换，拿它算位移窗口会跳，甚至会跟鼠标脱节。
 fn attach_drag<W: WidgetBase>(w: &mut W, win: &Window) {
     let mut win = win.clone();
     let mut last = (0, 0);
     w.handle(move |_, ev| match ev {
         Event::Push => {
-            last = (app::event_x_root(), app::event_y_root());
+            last = cursor_phys();
             true
         }
         Event::Drag => {
-            let (x, y) = (app::event_x_root(), app::event_y_root());
-            win.set_pos(win.x() + x - last.0, win.y() + y - last.1);
-            last = (x, y);
+            let cur = cursor_phys();
+            move_window_phys(&mut win, cur.0 - last.0, cur.1 - last.1);
+            last = cur;
             true
         }
         _ => false,
     });
+}
+
+/// 鼠标当前的物理坐标（不随显示器缩放变化）
+#[cfg(target_os = "windows")]
+fn cursor_phys() -> (i32, i32) {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn GetCursorPos(p: *mut [i32; 2]) -> i32;
+    }
+    let mut p = [0i32; 2];
+    unsafe { GetCursorPos(&mut p) };
+    (p[0], p[1])
+}
+
+/// 非 Windows 平台没有物理/逻辑之分，直接用 FLTK 的根坐标
+#[cfg(not(target_os = "windows"))]
+fn cursor_phys() -> (i32, i32) {
+    (app::event_x_root(), app::event_y_root())
+}
+
+/// 按物理像素平移窗口，尺寸不动
+#[cfg(target_os = "windows")]
+fn move_window_phys(win: &mut Window, dx: i32, dy: i32) {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn GetWindowRect(h: isize, r: *mut [i32; 4]) -> i32;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let hwnd = win.raw_handle() as isize;
+    if hwnd == 0 || (dx == 0 && dy == 0) {
+        return;
+    }
+    let mut r = [0i32; 4];
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    unsafe { SetWindowPos(hwnd, 0, r[0] + dx, r[1] + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// 非 Windows 平台直接走 FLTK 自己的移动
+#[cfg(not(target_os = "windows"))]
+fn move_window_phys(win: &mut Window, dx: i32, dy: i32) {
+    win.set_pos(win.x() + dx, win.y() + dy);
 }
 
 /// 控件矩形是否覆盖鼠标（FLTK 的控件坐标本来就已经是窗口绝对坐标，不用再往上加父级）
@@ -1563,6 +1610,8 @@ pub fn platform_window_fixups(win: &Window) {
         if hwnd == 0 {
             return;
         }
+        // 跨不同 DPI 的显示器移动时接管 WM_DPICHANGED（见 install_dpi_hook）
+        install_dpi_hook(hwnd);
         // Win11 圆角，旧系统静默忽略
         DwmSetWindowAttribute(hwnd, 33, &2u32, 4);
         // 无边框窗口默认无任务栏按钮，补 WS_EX_APPWINDOW
@@ -1580,6 +1629,130 @@ pub fn platform_window_fixups(win: &Window) {
 /// 非 Windows 平台没有 dwmapi/user32，留空实现让调用点不分平台
 #[cfg(not(target_os = "windows"))]
 pub fn platform_window_fixups(_win: &Window) {}
+
+/// 跨不同 DPI 的显示器移动窗口时，接管 WM_DPICHANGED 让 FLTK 重新缩放重排。
+///
+/// FLTK 1.5 只在「当前屏 DPI 变了」或「FLTK 认为换了屏」两种情况下才重排窗口，可
+/// WM_MOVE 比 WM_DPICHANGED 先到，FLTK 在 WM_MOVE 里已经把窗口的 screen_num 换成了新屏，
+/// 等 WM_DPICHANGED 到达时两个条件都不成立，于是它什么都不做：窗口物理尺寸停在旧屏的
+/// 大小、双缓冲里还是旧缩放的画面，之后定时重绘的控件按新缩放画上去就出现重影和错位。
+/// 拖动过程中 FLTK 还会拿新屏的缩放去换算物理尺寸，把逻辑宽高算成物理值（860 变 1075）。
+/// 这里在消息处理完之后延后一拍归一化（见 normalize_window_scale）。
+#[cfg(target_os = "windows")]
+fn install_dpi_hook(hwnd: isize) {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn SetWindowLongPtrW(h: isize, idx: i32, val: isize) -> isize;
+    }
+    const GWLP_WNDPROC: i32 = -4;
+    MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, dpi_wndproc as *const () as usize as isize) };
+    OLD_WNDPROC.store(old, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 主窗口句柄（只有一个窗口，跨屏归一化时用它找回 FLTK 窗口）
+#[cfg(target_os = "windows")]
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// FLTK 原来的窗口过程
+#[cfg(target_os = "windows")]
+static OLD_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 已经排了一次归一化，别重复排
+#[cfg(target_os = "windows")]
+static NORMALIZE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn dpi_wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn CallWindowProcW(proc: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+    const WM_DPICHANGED: u32 = 0x02E0;
+    let old = OLD_WNDPROC.load(std::sync::atomic::Ordering::Relaxed);
+    let ret = unsafe { CallWindowProcW(old, hwnd, msg, wp, lp) };
+    if msg == WM_DPICHANGED && !NORMALIZE_PENDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // 延后到事件循环里做：rescale 内部要 wait_for_expose 嵌套跑事件循环，
+        // 在窗口过程里直接调会打断当前消息分发；拖动中窗口还在动，等它停下来
+        app::add_timeout3(0.08, |_| {
+            NORMALIZE_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+            normalize_window_scale();
+        });
+    }
+    ret
+}
+
+/// 按窗口实际所在的显示器，把 FLTK 的缩放、窗口逻辑尺寸、物理尺寸和双缓冲一次性对齐。
+///
+/// 跨屏拖动时 FLTK 会留下三种不一致：逻辑宽高被算成物理值、物理尺寸还是旧屏缩放、
+/// 双缓冲里是旧缩放的画面。这里以 Win32 的物理矩形和窗口实际 DPI 为准重建一次：
+/// 先把逻辑尺寸纠回设计尺寸（rescale 是拿当前逻辑宽高重算物理尺寸的，不纠会再放大一轮），
+/// 再调 FLTK 的屏幕缩放 —— 它会重建双缓冲、按逻辑尺寸重算物理尺寸并整窗重绘。
+#[cfg(target_os = "windows")]
+fn normalize_window_scale() {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn GetWindowRect(h: isize, r: *mut [i32; 4]) -> i32;
+        fn GetDpiForWindow(h: isize) -> u32;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    let Some(mut win) = (unsafe { Window::find_by_handle(hwnd as *mut std::ffi::c_void) }) else {
+        return;
+    };
+    let mut r = [0i32; 4];
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        return;
+    }
+    let scale = dpi as f32 / 96.0;
+    let (cx, cy) = ((r[0] + r[2]) as f32 / 2.0, (r[1] + r[3]) as f32 / 2.0);
+    let Some(ns) = fltk_screen_at(cx, cy) else {
+        return;
+    };
+    // FLTK 现在记的该屏缩放：逻辑坐标按它换算，set_screen_scale 之后再按新值重排
+    let old_scale = app::screen_scale(ns);
+    let lx = (r[0] as f32 / old_scale).round() as i32;
+    let ly = (r[1] as f32 / old_scale).round() as i32;
+    win.set_screen_num(ns);
+    win.resize(lx, ly, WIN_W, WIN_H);
+    // 缩放值没变也要调：FLTK 自己的 WM_DPICHANGED 已经空跑，只有这次调用会重建
+    // 双缓冲、按逻辑尺寸重算物理尺寸并整窗重绘
+    app::set_screen_scale(ns, scale);
+    // 兜底：物理矩形和 FLTK 认为的对不上（比如上面 resize 没真正落到系统）就直接按物理像素摆正
+    let mut r2 = [0i32; 4];
+    unsafe { GetWindowRect(hwnd, &mut r2) };
+    let want_x = (win.x() as f32 * scale).round() as i32;
+    let want_y = (win.y() as f32 * scale).round() as i32;
+    let want_w = (WIN_W as f32 * scale) as i32;
+    let want_h = (WIN_H as f32 * scale) as i32;
+    let ok = (r2[0] - want_x).abs() <= 1
+        && (r2[1] - want_y).abs() <= 1
+        && (r2[2] - r2[0] - want_w).abs() <= 1
+        && (r2[3] - r2[1] - want_h).abs() <= 1;
+    if !ok {
+        unsafe { SetWindowPos(hwnd, 0, want_x, want_y, want_w, want_h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        win.redraw();
+    }
+}
+
+/// 物理坐标点落在哪块 FLTK 屏幕上
+/// （`screen_xywh` 返回的是除过缩放的逻辑值，乘回缩放才是物理矩形）
+#[cfg(target_os = "windows")]
+fn fltk_screen_at(cx: f32, cy: f32) -> Option<i32> {
+    (0..app::screen_count()).find(|&n| {
+        let s = app::screen_scale(n);
+        let (x, y, w, h) = app::screen_xywh(n);
+        let (x, y, w, h) = (x as f32 * s, y as f32 * s, w as f32 * s, h as f32 * s);
+        cx >= x && cx < x + w && cy >= y && cy < y + h
+    })
+}
 
 /// 给进程一个显式 AppUserModelID。
 ///
