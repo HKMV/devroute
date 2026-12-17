@@ -73,7 +73,7 @@ sites_partial_fail = "%{n} site(s) failed to start (%{names}); the rest keep run
 
 [banner]
 tip = "Path %{prefix} forwarded to %{host} (forward path prefix %{fprefix})"
-footer = "Powered by devroute"
+footer = "Powered by devroute v%{version}"
 stale_cache_tip = "Page resource failed to load (404): the browser cache may be stale — hard-refresh (Ctrl+F5) or clear the cache and retry"
 stale_cache_close = "Close"
 stale_cache_brand = "devroute"

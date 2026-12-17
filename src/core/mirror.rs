@@ -561,7 +561,7 @@ fn is_top_level(req: &Request) -> bool {
 
 /// 页面底部居中的署名条：纯内联样式，不依赖任何外部资源，也不会挡住页面点击
 fn footer_html() -> String {
-    let text = t!("banner.footer");
+    let text = t!("banner.footer", version = env!("CARGO_PKG_VERSION"));
     format!(
         r#"<div id="devroute-footer" style="position:fixed;left:50%;bottom:10px;transform:translateX(-50%);z-index:2147483647;background:rgba(0,0,0,0.55);color:#fff;padding:5px 12px;border-radius:6px;font:12px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;pointer-events:none;white-space:nowrap;">{text}</div>"#
     )
@@ -1165,11 +1165,14 @@ mod tests {
 
     #[test]
     fn footer_follows_ui_language() {
-        // 署名条文案跟界面语言走：英文界面注入英文，中文界面注入中文
+        // 署名条文案跟界面语言走：英文界面注入英文，中文界面注入中文；两边都带当前版本号
+        let version = env!("CARGO_PKG_VERSION");
         rust_i18n::set_locale("en");
-        assert!(footer_html().contains("Powered by devroute"));
+        let en = footer_html();
+        assert!(en.contains(&format!("Powered by devroute v{version}")));
         rust_i18n::set_locale("zh");
-        assert!(footer_html().contains("由 devroute 提供支持"));
+        let zh = footer_html();
+        assert!(zh.contains(&format!("由 devroute v{version} 提供支持")));
     }
 
     #[test]
@@ -1336,6 +1339,8 @@ mod tests {
         let page = raw_get(&local, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(page.starts_with("HTTP/1.1 200"));
         assert!(page.contains("devroute-stale-tip") && page.contains("devroute-footer"));
+        // 署名条带当前版本号
+        assert!(page.contains(env!("CARGO_PKG_VERSION")));
         assert!(page.find("devroute-stale-tip").unwrap() < page.find("<link").unwrap());
         assert!(page.contains("Cache-Control: no-store"));
         assert!(!page.contains("max-age=3600") && !page.contains("ETag:"));
