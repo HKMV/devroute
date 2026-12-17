@@ -74,3 +74,6 @@ sites_partial_fail = "%{n} 个站点启动失败（%{names}），其余站点照
 [banner]
 tip = "路径 %{prefix} 转发到 %{host}（转发路径前缀 %{fprefix}）"
 footer = "由 devroute 提供支持"
+stale_cache_tip = "页面资源加载失败（404）：浏览器缓存可能过旧，请强制刷新（Ctrl+F5）或清理缓存后重试"
+stale_cache_close = "关闭"
+stale_cache_brand = "devroute"

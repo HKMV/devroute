@@ -333,7 +333,18 @@ pub(crate) async fn handle(
 
     let (rhead, rrest) = read_head(&mut upstream).await?;
     let resp = Response::parse(&rhead)?;
-    let headers = transform_headers(&resp.headers, &ctx);
+    // HEAD 是注入脚本自己用来确认 404 的探测请求，不重复打日志
+    if mirrored
+        && resp.status == 404
+        && !req.method.eq_ignore_ascii_case("HEAD")
+        && is_script_or_style_path(&req.path)
+    {
+        warn!(
+            "[{}] 静态资源 404（浏览器缓存可能过旧，需要清理缓存）: {} {}",
+            ctx.name, req.method, req.path
+        );
+    }
+    let mut headers = transform_headers(&resp.headers, &ctx);
 
     if should_rewrite_body(&req, &resp, mirrored) {
         // 给上游发了 Connection: close，读到 EOF 就是完整响应体
@@ -345,11 +356,14 @@ pub(crate) async fn handle(
             body
         };
         let body = if body.len() <= MAX_REWRITE {
-            // 只给顶层文档挂署名条：iframe / embed 里那份会挤在小框里挡内容
+            // 只给顶层文档挂署名条和提示脚本：iframe / embed 里那份会挤在小框里挡内容
             rewrite_body(body, &resp.content_type(), &ctx, is_top_level(&req))
         } else {
             body
         };
+        if resp.content_type().contains("html") {
+            disable_html_cache(&mut headers);
+        }
         let head = rebuild_head(&resp.status_line, &headers, Some(body.len()));
         client.write_all(head.as_bytes()).await?;
         client.write_all(&body).await?;
@@ -510,10 +524,28 @@ fn rewrite_body(body: Vec<u8>, content_type: &str, ctx: &SiteCtx, badge: bool) -
         // 改写了脚本内容，SRI 哈希必然对不上，浏览器会拒绝执行 → 剥掉 integrity 属性
         // 再在页面底部注入署名条：从本地端口看上游页面时，一眼能看出这页是 devroute 镜像的
         let body = strip_integrity(body);
-        if badge { inject_footer(body) } else { body }
+        if badge { inject_overlays(body) } else { body }
     } else {
         body
     }
+}
+
+/// 脚本/样式这类带构建哈希的静态资源：上游重新构建后，旧哈希对应的文件就不存在了
+fn is_script_or_style_path(path: &str) -> bool {
+    let p = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
+    [".js", ".mjs", ".css"].iter().any(|ext| p.ends_with(ext))
+}
+
+/// 改写后的 HTML 禁用浏览器缓存：页面里注入了提示脚本，且页面引用的构建产物哈希
+/// 会随上游发版变化，浏览器缓存旧页面就会去请求已经不存在的 js/css（404）
+fn disable_html_cache(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| {
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "cache-control" | "etag" | "last-modified" | "expires"
+        )
+    });
+    headers.push(("Cache-Control".to_string(), "no-store".to_string()));
 }
 
 /// 顶层文档才挂署名条。浏览器带 `Sec-Fetch-Dest`，iframe/embed 里的那份注入会挤在小框里
@@ -536,7 +568,7 @@ fn footer_html() -> String {
 }
 
 /// 只往完整文档里注入：AJAX 拿到的 HTML 片段（没有 html/body 结构）插进去会破坏页面布局
-fn inject_footer(body: Vec<u8>) -> Vec<u8> {
+fn inject_overlays(body: Vec<u8>) -> Vec<u8> {
     let head = &body[..body.len().min(2048)];
     let is_document = [b"<html".as_slice(), b"<body"]
         .iter()
@@ -544,7 +576,52 @@ fn inject_footer(body: Vec<u8>) -> Vec<u8> {
     if !is_document {
         return body;
     }
+    let body = inject_into_head(body, stale_cache_script().as_bytes());
     crate::core::http::inject_into_html(body, &footer_html())
+}
+
+/// 把片段插到 `<head>` 开头：资源加载失败监听必须先于页面自己的 link/script 执行，
+/// 否则 head 里那些资源的 error 事件已经发完，捕不到。没有 `<head>` 就退回 `</body>` 前
+fn inject_into_head(mut body: Vec<u8>, snippet: &[u8]) -> Vec<u8> {
+    if let Some(p) = body.windows(5).position(|w| w.eq_ignore_ascii_case(b"<head"))
+        && let Some(off) = body[p..].iter().position(|&c| c == b'>')
+    {
+        let at = p + off + 1;
+        body.splice(at..at, snippet.iter().copied());
+        return body;
+    }
+    crate::core::http::inject_into_html(body, &String::from_utf8_lossy(snippet))
+}
+
+/// 静态资源 404 时显示的提示条：页面里的脚本捕获资源加载失败，用 HEAD 确认是 404
+/// 后才创建提示条（样式内联、不依赖外部资源，末尾的 ✕ 按钮可关闭）
+fn stale_cache_script() -> String {
+    let text = js_string(&t!("banner.stale_cache_tip"));
+    let close = js_string(&t!("banner.stale_cache_close"));
+    let brand = js_string(&t!("banner.stale_cache_brand"));
+    format!(
+        r#"<script>(function(){{var TEXT={text},CLOSE={close},BRAND={brand},shown=false;function show(){{if(shown)return;shown=true;var d=document.createElement('div');d.id='devroute-stale-tip';d.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;background:rgba(180,30,30,0.75);color:#fff;padding:6px 10px 6px 10px;border-radius:6px;font:13px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;box-shadow:0 2px 10px rgba(0,0,0,0.3);max-width:90vw;width:max-content;display:flex;align-items:center;gap:10px;";var g=document.createElement('span');g.textContent=BRAND;g.style.cssText="flex:none;font-size:12px;font-weight:700;letter-spacing:.2px;background:rgba(255,255,255,0.2);padding:1px 7px;border-radius:4px;";var s=document.createElement('span');s.textContent=TEXT;var b=document.createElement('span');b.textContent='\u2715';b.title=CLOSE;b.setAttribute('role','button');b.style.cssText="cursor:pointer;font-size:14px;line-height:1;opacity:.85;padding:2px 4px;flex:none;";b.onmouseenter=function(){{b.style.opacity='1';}};b.onmouseleave=function(){{b.style.opacity='.85';}};b.onclick=function(){{d.remove();}};d.appendChild(g);d.appendChild(s);d.appendChild(b);(document.body||document.documentElement).appendChild(d);}}window.addEventListener('error',function(e){{var el=e.target;if(!el||el===window||el===document)return;var u=el.src||el.href;if(!u)return;var a;try{{a=new URL(u,location.href);}}catch(_){{return;}}if(a.origin!==location.origin||!/\.(js|mjs|css)$/i.test(a.pathname))return;fetch(a.href,{{method:'HEAD',cache:'no-store'}}).then(function(r){{if(r.status===404)show();}}).catch(function(){{}});}},true);}})();</script>"#
+    )
+}
+
+/// JS 字符串字面量：文案来自语言资源，转义引号/反斜杠，并避免 `</script>` 之类的拼接风险
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn replace_origin(body: &[u8], ctx: &SiteCtx) -> Vec<u8> {
@@ -1125,7 +1202,155 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_head_keeps_length_when_streaming() {        let headers = vec![
+    fn detects_script_and_style_paths() {
+        assert!(is_script_or_style_path("/admin/static/css/9379.ecf62778.css"));
+        assert!(is_script_or_style_path("/admin/static/js/9379.bc984dab.js"));
+        assert!(is_script_or_style_path("/a/app.mjs?v=2"));
+        assert!(!is_script_or_style_path("/api/user/list"));
+        assert!(!is_script_or_style_path("/.well-known/appspecific/com.chrome.devtools.json"));
+        assert!(!is_script_or_style_path("/static/css/app.css/extra"));
+    }
+
+    #[test]
+    fn injects_stale_cache_hint_with_404_probe() {
+        let c = ctx();
+        let html = br#"<html><head><link rel="stylesheet" href="/a.css"><script src="/b.js"></script></head><body><h1>hi</h1></body></html>"#;
+        let out = String::from_utf8(rewrite_body(html.to_vec(), "text/html; charset=utf-8", &c, true)).unwrap();
+        assert_eq!(out.matches("devroute-stale-tip").count(), 1);
+        assert!(out.contains("method:'HEAD'"));
+        assert!(out.contains("r.status===404"));
+        // 单行不折行，末尾是独立的 ✕ 关闭按钮，左侧带 devroute 标识
+        assert!(out.contains("width:max-content"));
+        assert!(out.contains("\\u2715"));
+        assert!(out.contains("\"devroute\""));
+        // 两种语言文案都带强制刷新提示
+        assert!(out.contains("Ctrl+F5"));
+        // 监听脚本必须排在页面自己的资源标签之前，否则 head 里资源的 error 事件已经发完
+        assert!(out.find("devroute-stale-tip").unwrap() < out.find("<link").unwrap());
+        assert!(out.find("devroute-stale-tip").unwrap() < out.find("</head>").unwrap());
+        // 署名条仍在 </body> 前
+        assert!(out.find("devroute-footer").unwrap() < out.find("</body>").unwrap());
+    }
+
+    #[test]
+    fn stale_cache_hint_skipped_for_fragments_and_iframes() {
+        let c = ctx();
+        // AJAX 拿到的 HTML 片段不注入
+        let frag = rewrite_body(b"<div>row</div>".to_vec(), "text/html", &c, true);
+        assert_eq!(frag, b"<div>row</div>".to_vec());
+        // iframe 文档不挂提示条
+        let out =
+            String::from_utf8(rewrite_body(b"<html><body>x</body></html>".to_vec(), "text/html", &c, false)).unwrap();
+        assert!(!out.contains("devroute-stale-tip"));
+    }
+
+    #[test]
+    fn stale_cache_hint_follows_ui_language() {
+        rust_i18n::set_locale("en");
+        assert!(stale_cache_script().contains("cache may be stale"));
+        rust_i18n::set_locale("zh");
+        assert!(stale_cache_script().contains("缓存可能过旧"));
+    }
+
+    #[test]
+    fn stale_cache_script_escapes_js_string() {
+        assert_eq!(js_string("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(js_string("</script>"), r#""\u003c/script\u003e""#);
+        assert!(stale_cache_script().starts_with("<script>"));
+    }
+
+    #[test]
+    fn html_responses_disable_browser_cache() {
+        let mut headers = vec![
+            ("Content-Type".to_string(), "text/html".to_string()),
+            ("Cache-Control".to_string(), "max-age=3600".to_string()),
+            ("ETag".to_string(), "\"v1\"".to_string()),
+            ("Last-Modified".to_string(), "Wed, 17 Dec 2026 04:00:00 GMT".to_string()),
+            ("Expires".to_string(), "Wed, 17 Dec 2026 05:00:00 GMT".to_string()),
+        ];
+        disable_html_cache(&mut headers);
+        assert!(headers.iter().any(|(n, v)| n == "Cache-Control" && v == "no-store"));
+        assert!(!headers.iter().any(|(n, _)| matches!(n.as_str(), "ETag" | "Last-Modified" | "Expires")));
+        assert_eq!(headers.iter().filter(|(n, _)| n == "Cache-Control").count(), 1);
+    }
+
+    /// 假上游：`GET /` 返回带缓存头的页面，其它路径一律 404（模拟上游发版后旧哈希资源消失）
+    async fn spawn_fake_upstream() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    let (status, body) = if first.starts_with("GET / ") {
+                        ("200 OK", "<html><head><link rel=\"stylesheet\" href=\"/app.css\"></head><body>hi</body></html>")
+                    } else {
+                        ("404 Not Found", "<html><body>404</body></html>")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: max-age=3600\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn raw_get(addr: &str, req: &str) -> String {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        sock.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn mirror_page_injects_hint_and_is_not_cached() {
+        let up = spawn_fake_upstream().await;
+        let mut s = site(&format!("http://{up}"));
+        s.listen_addr = "127.0.0.1:0".into();
+        let ctx = Arc::new(SiteCtx::new(&s).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap().to_string();
+        let engine = Arc::new(RouteEngine {
+            rules: Arc::new(tokio::sync::RwLock::new(vec![])),
+        });
+        let stats = Stats::shared();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let (engine, stats, ctx) = (engine.clone(), stats.clone(), ctx.clone());
+                tokio::spawn(async move {
+                    let _ = handle(sock, engine, stats, ctx).await;
+                });
+            }
+        });
+
+        // 页面：注入署名条 + 缓存提示脚本，HTML 响应禁止浏览器缓存
+        let page = raw_get(&local, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200"));
+        assert!(page.contains("devroute-stale-tip") && page.contains("devroute-footer"));
+        assert!(page.find("devroute-stale-tip").unwrap() < page.find("<link").unwrap());
+        assert!(page.contains("Cache-Control: no-store"));
+        assert!(!page.contains("max-age=3600") && !page.contains("ETag:"));
+
+        // 旧哈希资源：上游 404 原样返回，页面脚本据此弹提示
+        let missing =
+            raw_get(&local, "GET /admin/static/js/9379.bc984dab.js HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(missing.starts_with("HTTP/1.1 404"));
+        // HEAD 探测同样 404，但不带响应体
+        let probe =
+            raw_get(&local, "HEAD /admin/static/css/9379.ecf62778.css HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(probe.starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn rebuild_head_keeps_length_when_streaming() {
+        let headers = vec![
             ("Content-Type".to_string(), "text/plain".to_string()),
             ("Content-Length".to_string(), "3".to_string()),
         ];

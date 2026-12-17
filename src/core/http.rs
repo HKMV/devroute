@@ -447,7 +447,7 @@ fn banner_html(rule: &RouteRule) -> String {
 }
 
 /// HTML 转义：target/path 来自外部请求，不能裸拼进页面
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
