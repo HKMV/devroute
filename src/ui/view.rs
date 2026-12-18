@@ -9,6 +9,7 @@ use fltk::image::RgbImage;
 use fltk::text::{TextBuffer, TextDisplay};
 use fltk::{button::{Button, CheckButton}, frame::Frame, input::Input, prelude::*, valuator::Scrollbar, window::Window};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! {
     static CURRENT_PAL: Cell<Palette> = Cell::new(palette(false));
@@ -140,10 +141,13 @@ pub struct Palette {
     pub row_sel: Color,  // 选中的站点行底色（规则区正在编辑谁）
     pub check_bg: Color, // 复选框框体（FLTK 用全局 FL_BACKGROUND2_COLOR 画，也影响勾的取色）
     pub accent: Color,   // 主按钮
+    pub accent_hover: Color, // 主按钮悬浮
+    pub hover_bg: Color, // 行内按钮/分段控件悬浮底色
     pub danger: Color,   // 删除
     pub ok: Color,       // 运行状态
     pub border: Color,   // 窗口边框
     pub field_border: Color, // 输入框/复选框描边（比 border 重一档，浅底上要看得见）
+    pub field_hover: Color,  // 输入框/复选框/滚动条滑块悬浮时的描边
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -160,10 +164,13 @@ pub fn palette(dark: bool) -> Palette {
             // 所以框体取足够深的色，蓝勾才留得住（阈值 99，accent 亮度约 121）
             check_bg: Color::from_hex(0x0a1018),
             accent: Color::from_hex(0x3b82f6),
+            accent_hover: Color::from_hex(0x60a5fa),
+            hover_bg: Color::from_hex(0x4b5563),
             danger: Color::from_hex(0xef4444),
             ok: Color::from_hex(0x34d399),
             border: Color::from_hex(0x374151),
             field_border: Color::from_hex(0x6b7280),
+            field_hover: Color::from_hex(0x9ca3af),
         }
     } else {
         Palette {
@@ -176,10 +183,13 @@ pub fn palette(dark: bool) -> Palette {
             row_sel: Color::from_hex(0xeff6ff),
             check_bg: Color::from_hex(0xf3f4f6),
             accent: Color::from_hex(0x2563eb),
+            accent_hover: Color::from_hex(0x3b82f6),
+            hover_bg: Color::from_hex(0xe5e7eb),
             danger: Color::from_hex(0xdc2626),
             ok: Color::from_hex(0x059669),
             border: Color::from_hex(0xe5e7eb),
             field_border: Color::from_hex(0xd1d5db),
+            field_hover: Color::from_hex(0x9ca3af),
         }
     }
 }
@@ -283,6 +293,146 @@ pub(crate) fn style_input(inp: &mut Input, pal: Palette) {
     inp.set_color(pal.input_bg);
     inp.set_text_color(pal.text);
     inp.set_text_size(14);
+    // 悬浮时在原描边上再描一圈悬浮色（FLTK 画完输入框之后再叠上去，不动它自己的文字/光标绘制）
+    inp.draw(|inp| {
+        if !inp.active() {
+            note_disabled_hover(inp);
+            return;
+        }
+        if mouse_over(inp) {
+            fltk::draw::set_draw_color(current_pal().field_hover);
+            fltk::draw::draw_rounded_rect(inp.x(), inp.y(), inp.w(), inp.h(), CORNER_R);
+        }
+    });
+}
+
+/// 按钮悬浮时的高亮方式
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    /// 主按钮（主色底）：底色亮一档
+    Primary,
+    /// 行内按钮（浅底描边）：底色深一档，文字不变
+    Ghost,
+    /// 分段控件项：选中项底色亮一档，未选中项浮出一块浅底
+    Seg,
+}
+
+/// 给按钮装悬浮反馈：鼠标在按钮上时换一套高亮配色，按下时再深一档；禁用时褪成灰底灰字。
+///
+/// 不在 Enter/Leave 里改配色 —— FLTK 的这两个事件不是可靠的「鼠标进出」信号：焦点变化、
+/// 窗口激活都会重发 Enter，Leave 还会发给早就不在鼠标下的控件，按事件存状态会残留高亮。
+/// 改成接管绘制，画的时候按当前鼠标位置和调色板现算；Enter/Leave 只用来触发一次重绘。
+/// 静止配色仍由调用方/主题刷新通过 set_color/set_label_color 决定（弹窗的 ✕ 是卡片底色、
+/// 分段控件的选中项是主色底），这里只在悬浮和禁用时盖上去。
+///
+/// 禁用态必须自己画：接管绘制后 FLTK 那套 `fl_inactive` 褪色不再生效，
+/// 不补的话禁用按钮和能点的一模一样，只有鼠标放上去没反应这一个区别。
+fn attach_hover(b: &mut Button, kind: Hover) {
+    b.super_draw(false);
+    b.draw(move |b| {
+        let pal = current_pal();
+        note_disabled_hover(b);
+        let rest_bg = b.color();
+        let rest_fg = b.label_color();
+        let frame = b.frame();
+        let hot = b.active() && mouse_over(b);
+        let down = hot && b.value();
+        let (frame, bg, fg) = if !b.active() {
+            // 主按钮褪成灰底灰字（accent 没有非激活变体）；行内按钮底色不变，只把文字压灰
+            let bg = if kind == Hover::Primary { pal.input_bg } else { rest_bg };
+            (frame, bg, pal.subtext)
+        } else {
+            match (kind, hot) {
+                (_, false) => (frame, rest_bg, rest_fg),
+                (Hover::Primary, true) => (frame, if down { pal.accent } else { pal.accent_hover }, Color::White),
+                (Hover::Ghost, true) => (frame, if down { pal.field_border } else { pal.hover_bg }, rest_fg),
+                // 选中项是主色底，和主按钮一样亮一档；未选中项原本没有框，悬浮才浮出一块底
+                (Hover::Seg, true) if rest_bg == pal.accent => {
+                    (frame, if down { pal.accent } else { pal.accent_hover }, Color::White)
+                }
+                (Hover::Seg, true) => (FrameType::RFlatBox, pal.hover_bg, pal.text),
+            }
+        };
+        if frame != FrameType::NoBox {
+            fltk::draw::draw_box(frame, b.x(), b.y(), b.w(), b.h(), bg);
+        }
+        fltk::draw::set_font(b.label_font(), b.label_size());
+        fltk::draw::set_draw_color(fg);
+        fltk::draw::draw_text2(&b.label(), b.x(), b.y(), b.w(), b.h(), b.align());
+    });
+    b.handle(|b, ev| {
+        if matches!(ev, Event::Enter | Event::Leave) {
+            b.redraw();
+        }
+        false
+    });
+    ensure_hover_watch();
+}
+
+thread_local! {
+    /// 上一次看到的光标物理坐标：变了就整窗重绘，让悬浮反馈跟着光标走
+    static HOVER_POS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// 蒙版层根组（站点规则弹窗 / 更新提示弹窗的容器）
+    static OVERLAY_ROOT: std::cell::RefCell<Option<Group>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 启动悬浮跟踪：配色在 draw 里按光标位置现算，不存状态；这里只在光标位置变化、
+/// 且变化前后有一端落在本程序窗口里时整窗重绘（光标移出窗口也要重绘一次，撤掉悬浮态）。
+fn ensure_hover_watch() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    app::add_timeout3(0.05, |h| {
+        let pos = cursor_phys();
+        HOVER_POS.with(|p| {
+            let prev = p.replace(pos);
+            if prev != pos && (cursor_over_app(prev) || cursor_over_app(pos)) {
+                // 先清零再重绘：禁用控件的 draw 会重新登记，重绘完就知道光标下有没有禁用控件
+                refresh_scrollbar_hover();
+                DISABLED_HOVER.with(|c| c.set(false));
+                app::redraw();
+                app::flush();
+                let no = DISABLED_HOVER.with(|c| c.get());
+                if CURSOR_NO.with(|c| c.replace(no)) != no {
+                    apply_disabled_cursor();
+                }
+            }
+        });
+        app::repeat_timeout3(0.05, h);
+    });
+}
+
+/// 让窗口重新走一遍 WM_SETCURSOR，窗口过程会按 DISABLED_HOVER 决定要不要换成禁止光标
+#[cfg(target_os = "windows")]
+fn apply_disabled_cursor() {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn PostMessageW(h: isize, msg: u32, wp: usize, lp: isize) -> i32;
+    }
+    const WM_SETCURSOR: u32 = 0x0020;
+    let hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    // lParam 低 16 位是命中测试结果，1 = HTCLIENT
+    unsafe { PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, 1) };
+}
+
+/// 非 Windows 平台没有 IDC_NO 这种光标，不做处理
+#[cfg(not(target_os = "windows"))]
+fn apply_disabled_cursor() {}
+
+/// 光标是否落在本程序的任一窗口里
+fn cursor_over_app(p: (i32, i32)) -> bool {
+    let Some(wins) = app::windows() else {
+        return false;
+    };
+    wins.iter().any(|w| {
+        window_phys_rect(w).is_some_and(|(x, y, ww, hh)| {
+            p.0 >= x && p.0 < x + ww && p.1 >= y && p.1 < y + hh
+        })
+    })
 }
 
 pub(crate) fn style_primary_btn(b: &mut Button, pal: Palette) {
@@ -292,10 +442,11 @@ pub(crate) fn style_primary_btn(b: &mut Button, pal: Palette) {
     b.set_label_color(Color::White);
     b.set_label_size(14);
     b.visible_focus(false); // 焦点虚线框丑，但全局关掉会导致输入框光标不闪
+    attach_hover(b, Hover::Primary);
 }
 
-/// 主按钮的禁用配色：accent 是 RGB 色，FLTK 没有它的「非激活变体」，
-/// set_enabled(false) 只吞点击、外观一点不变，看着还像能点，所以禁用时手动换成灰底灰字
+/// 主按钮的禁用静止色：禁用外观由 attach_hover 的绘制逻辑按 active() 现算，
+/// 这里把控件自身的颜色也同步成灰底灰字，别处读 b.color() 时才不会拿到主色
 pub(crate) fn style_primary_btn_disabled(b: &mut Button, pal: Palette) {
     b.set_color(pal.input_bg);
     b.set_label_color(pal.subtext);
@@ -309,6 +460,7 @@ pub(crate) fn style_ghost_btn(b: &mut Button, pal: Palette) {
     b.set_color(pal.input_bg);
     b.set_label_color(pal.text);
     b.visible_focus(false);
+    attach_hover(b, Hover::Ghost);
 }
 
 /// 行内「删除」按钮：与 ghost 按钮同框，只把文字换成危险色
@@ -328,6 +480,21 @@ pub(crate) fn style_check(b: &mut CheckButton, pal: Palette, label_size: i32) {
     b.set_label_color(pal.text);
     b.set_label_size(label_size);
     b.visible_focus(false);
+    // 悬浮时给勾选框描一圈悬浮色：框的几何照抄 Fl_Light_Button::draw ——
+    // 边长取 labelsize（上限 25），相对控件左上角 (2, (h - 边长) / 2)
+    b.draw(|b| {
+        if !b.active() {
+            note_disabled_hover(b);
+            return;
+        }
+        if !mouse_over(b) {
+            return;
+        }
+        let side = b.label_size().min(25);
+        let (bx, by) = (b.x() + 2, b.y() + (b.h() - side) / 2);
+        fltk::draw::set_draw_color(current_pal().field_hover);
+        fltk::draw::draw_rounded_rect(bx, by, side, side, CORNER_R_SMALL);
+    });
 }
 
 fn caption(text: &str, pal: Palette) -> Frame {
@@ -543,9 +710,9 @@ type IconCache = std::rc::Rc<IconSlot>;
 /// 图标按钮自己画：底板 + 正中的图标。
 /// 不用 widget 自带的 image：FLTK 把「图 + 空标签」当成图上文下整体居中，图标会被顶到
 /// 上半格；而且这条绘制路径还会在按钮上方留下残影。
-fn draw_icon(b: &mut Button, cache: &IconSlot, mark: &str, fg: Color) {
+fn draw_icon(b: &mut Button, cache: &IconSlot, mark: &str, bg: Color, fg: Color) {
     let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
-    fltk::draw::draw_box(b.frame(), x, y, w, h, b.color());
+    fltk::draw::draw_box(b.frame(), x, y, w, h, bg);
     let mut slot = cache.borrow_mut();
     if slot.0 != fg || slot.1.is_none() {
         slot.0 = fg;
@@ -559,23 +726,32 @@ fn draw_icon(b: &mut Button, cache: &IconSlot, mark: &str, fg: Color) {
 }
 
 fn draw_icon_btn(b: &mut Button, cache: &IconSlot) {
-    let fg = current_pal().subtext;
-    draw_icon(b, cache, GITHUB_MARK, fg);
+    let pal = current_pal();
+    let (bg, fg) = chrome_colors(pal, b.active() && mouse_over(b), false);
+    draw_icon(b, cache, GITHUB_MARK, bg, fg);
 }
 
 /// 更新图标：平时灰图标，发现新版本 / 下载中 / 等待重启时换主色提醒
 fn draw_update_icon_btn(b: &mut Button, cache: &IconSlot) {
     let pal = current_pal();
-    let fg = if UPDATE_HIGHLIGHT.with(|c| c.get()) {
-        pal.accent
-    } else {
-        pal.subtext
-    };
-    draw_icon(b, cache, UPDATE_MARK, fg);
+    let (bg, fg) = chrome_colors(pal, b.active() && mouse_over(b), false);
+    let fg = if UPDATE_HIGHLIGHT.with(|c| c.get()) { pal.accent } else { fg };
+    draw_icon(b, cache, UPDATE_MARK, bg, fg);
 }
 
-/// 标题栏按钮：ghost 静止态 + hover 变色（重写 handle 实现，点击转发给 callback）
-/// 配色每次事件现读 current_pal，主题切换后自动正确
+/// 标题栏按钮配色：平时透明底灰字，悬浮时换成描边色底 + 正文色文字（关闭键是危险色底白字）
+fn chrome_colors(pal: Palette, hot: bool, danger: bool) -> (Color, Color) {
+    if !hot {
+        (pal.bg, pal.subtext)
+    } else if danger {
+        (pal.danger, Color::White)
+    } else {
+        (pal.border, pal.text)
+    }
+}
+
+/// 标题栏按钮：ghost 静止态 + hover 变色，点击转发给 callback。
+/// hover 配色和普通按钮一样在 draw 里按光标位置现算，不靠 Enter/Leave 存状态。
 fn chrome_btn(label: &str, danger_hover: bool) -> Button {
     let mut b = Button::default().with_label(label);
     b.set_frame(FrameType::RFlatBox);
@@ -584,37 +760,28 @@ fn chrome_btn(label: &str, danger_hover: bool) -> Button {
     let pal = current_pal();
     b.set_color(pal.bg);
     b.set_label_color(pal.subtext);
-    b.handle(move |b, ev| {
+    b.super_draw(false);
+    b.draw(move |b| {
         let pal = current_pal();
-        match ev {
-            Event::Enter => {
-                let (bg, fg) = if danger_hover {
-                    (pal.danger, Color::White)
-                } else {
-                    (pal.border, pal.text)
-                };
-                b.set_color(bg);
-                b.set_label_color(fg);
-                b.redraw();
-                true
-            }
-            Event::Leave | Event::Released => {
-                if ev == Event::Released {
-                    b.do_callback();
-                    // 回调可能导致窗口最小化/关闭，Leave 事件不一定能到，主动恢复常态
-                }
-                b.set_color(pal.bg);
-                b.set_label_color(pal.subtext);
-                // 圆角绘制不覆盖四角像素，只重绘按钮会残留 hover 色的角，需要重绘父级背景
-                if let Some(mut p) = b.parent() {
-                    p.redraw();
-                }
-                true
-            }
-            Event::Push => true,
-            _ => false,
-        }
+        let (bg, fg) = chrome_colors(pal, b.active() && mouse_over(b), danger_hover);
+        fltk::draw::draw_box(b.frame(), b.x(), b.y(), b.w(), b.h(), bg);
+        fltk::draw::set_font(b.label_font(), b.label_size());
+        fltk::draw::set_draw_color(fg);
+        fltk::draw::draw_text2(&b.label(), b.x(), b.y(), b.w(), b.h(), b.align());
     });
+    b.handle(|b, ev| match ev {
+        Event::Released => {
+            b.do_callback();
+            true
+        }
+        Event::Push => true,
+        Event::Enter | Event::Leave => {
+            b.redraw();
+            true
+        }
+        _ => false,
+    });
+    ensure_hover_watch();
     b
 }
 
@@ -684,9 +851,149 @@ fn move_window_phys(win: &mut Window, dx: i32, dy: i32) {
     win.set_pos(win.x() + dx, win.y() + dy);
 }
 
-/// 控件矩形是否覆盖鼠标（FLTK 的控件坐标本来就已经是窗口绝对坐标，不用再往上加父级）
+/// 光标是否压在控件上。
+///
+/// 不用 FLTK 的 belowmouse / Enter-Leave：实测鼠标直接跳进窗口、或窗口重新激活时，分组
+/// 的命中测试会漏掉按钮（belowmouse 停在顶层窗口上），悬浮态时有时无；鼠标直接移出窗口
+/// 时按钮也收不到 Leave，高亮会留在画面上。这里直接拿 Win32 的真实光标坐标比控件矩形。
 fn mouse_over<W: WidgetExt>(w: &W) -> bool {
-    app::event_inside(w.x(), w.y(), w.w(), w.h())
+    cursor_on(w) && !hidden_by_overlay(w)
+}
+
+/// 光标是否压在这个控件的可见区域上（不看蒙版层）
+fn cursor_on<W: WidgetExt>(w: &W) -> bool {
+    let Some((x, y, ww, hh)) = widget_screen_rect(w) else {
+        return false;
+    };
+    let (cx, cy) = cursor_phys();
+    let (cx, cy) = (cx as f32, cy as f32);
+    cx >= x && cx < x + ww && cy >= y && cy < y + hh
+}
+
+thread_local! {
+    /// 本轮绘制里是否有禁用的控件压在光标下：决定窗口光标显不显示「禁止」
+    static DISABLED_HOVER: Cell<bool> = const { Cell::new(false) };
+    /// 上一次真正应用到窗口上的「禁止光标」状态，只在变化时去刷光标
+    static CURSOR_NO: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 绘制时登记「光标正压在这个禁用控件上」。
+///
+/// FLTK 没有「禁止」光标（Cursor 枚举里压根没有这一项），所以只能自己记一个标志，
+/// 由悬浮轮询在整窗重绘之后读出来，再让窗口过程在 WM_SETCURSOR 里换成 IDC_NO。
+fn note_disabled_hover<W: WidgetExt>(w: &W) {
+    if w.active() {
+        return;
+    }
+    if mouse_over(w) {
+        DISABLED_HOVER.with(|c| c.set(true));
+    }
+}
+
+/// 控件的可见矩形（窗口坐标系，与 FLTK 1.4 的 x()/y() 同一基准）。
+///
+/// 沿父链逐级取交集：滚动区里被裁掉的行仍然占着原来的坐标，只按控件自身矩形判定
+/// 会把「滚到视口外」的按钮/输入框当成压在光标下面。
+fn visible_rect<W: WidgetExt>(w: &W) -> (i32, i32, i32, i32) {
+    let (mut x, mut y, mut ww, mut hh) = (w.x(), w.y(), w.w(), w.h());
+    let Some(win) = w.window() else {
+        return (x, y, ww, hh);
+    };
+    let winp = win.as_widget_ptr();
+    let mut cur = w.parent();
+    while let Some(p) = cur {
+        if p.as_widget_ptr() == winp {
+            break;
+        }
+        // FLTK 1.4 的控件坐标已经是窗口坐标，直接和父控件矩形求交
+        let l = x.max(p.x());
+        let t = y.max(p.y());
+        let r = (x + ww).min(p.x() + p.w());
+        let b = (y + hh).min(p.y() + p.h());
+        x = l;
+        y = t;
+        ww = (r - l).max(0);
+        hh = (b - t).max(0);
+        if ww == 0 || hh == 0 {
+            break;
+        }
+        cur = p.parent();
+    }
+    (x, y, ww, hh)
+}
+
+/// 蒙版层开着、而控件不在蒙版层里：被压暗的那一层不响应悬浮，
+/// 否则鼠标划过蒙版会把底下的按钮点亮
+fn hidden_by_overlay<W: WidgetExt>(w: &W) -> bool {
+    OVERLAY_ROOT.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ov) = borrow.as_ref() else {
+            return false;
+        };
+        if !ov.visible() {
+            return false;
+        }
+        let ovp = ov.as_widget_ptr();
+        let mut cur = w.parent();
+        while let Some(p) = cur {
+            if p.as_widget_ptr() == ovp {
+                return false;
+            }
+            cur = p.parent();
+        }
+        true
+    })
+}
+
+/// 控件在屏幕上的物理矩形（左、上、宽、高）
+#[cfg(target_os = "windows")]
+fn widget_screen_rect<W: WidgetExt>(w: &W) -> Option<(f32, f32, f32, f32)> {
+    let win = w.window()?;
+    let (wx, wy, ww, wh) = window_phys_rect(&*win)?;
+    if win.w() <= 0 || win.h() <= 0 {
+        return None;
+    }
+    // 窗口逻辑尺寸和物理尺寸的比值就是这块屏当前的缩放，控件的逻辑坐标乘上去即物理坐标
+    let sx = ww as f32 / win.w() as f32;
+    let sy = wh as f32 / win.h() as f32;
+    let (vx, vy, vw, vh) = visible_rect(w);
+    Some((
+        wx as f32 + vx as f32 * sx,
+        wy as f32 + vy as f32 * sy,
+        vw as f32 * sx,
+        vh as f32 * sy,
+    ))
+}
+
+/// 非 Windows 平台没有物理/逻辑之分，FLTK 的根坐标就是屏幕坐标
+#[cfg(not(target_os = "windows"))]
+fn widget_screen_rect<W: WidgetExt>(w: &W) -> Option<(f32, f32, f32, f32)> {
+    let (vx, vy, vw, vh) = visible_rect(w);
+    let (ox, oy) = (w.x_root() - w.x(), w.y_root() - w.y());
+    Some(((ox + vx) as f32, (oy + vy) as f32, vw as f32, vh as f32))
+}
+
+/// 窗口的物理矩形（左、上、宽、高）
+#[cfg(target_os = "windows")]
+fn window_phys_rect<W: WindowExt + ?Sized>(win: &W) -> Option<(i32, i32, i32, i32)> {
+    #[link(name = "user32")]
+    unsafe extern "C" {
+        fn GetWindowRect(h: isize, r: *mut [i32; 4]) -> i32;
+    }
+    let hwnd = win.raw_handle() as isize;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut r = [0i32; 4];
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    Some((r[0], r[1], r[2] - r[0], r[3] - r[1]))
+}
+
+/// 非 Windows 平台没有物理/逻辑之分
+#[cfg(not(target_os = "windows"))]
+fn window_phys_rect<W: WindowExt + ?Sized>(win: &W) -> Option<(i32, i32, i32, i32)> {
+    let w: &dyn WindowExt = win;
+    Some((w.x_root(), w.y_root(), w.w(), w.h()))
 }
 
 /// 扁平滚动条：细条 + 平槽隐形 + 圆角滑块
@@ -706,6 +1013,13 @@ pub(crate) fn style_scroll(scroll: &mut Scroll, pal: Palette) {
     scroll.handle(|s, ev| ev == Event::MouseWheel && !mouse_over(s));
 }
 
+// 滑块颜色就是 selection_color：悬浮时把它换成悬浮色（见 refresh_scrollbar_hover）
+thread_local! {
+    /// 所有扁平滚动条。日志区那两条是 Fl_Text_Display 的内部子控件，拿不到派生句柄，
+    /// 挂不了绘制钩子，所以统一在悬浮轮询里按光标位置刷 selection_color
+    static SCROLLBARS: std::cell::RefCell<Vec<Scrollbar>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// 单条滚动条的统一外观（列表 Scroll 和日志 TextDisplay 共用，风格才不会两套）
 pub(crate) fn style_plain_scrollbar(sb: &mut Scrollbar, pal: Palette) {
     sb.set_frame(FrameType::FlatBox);
@@ -716,6 +1030,26 @@ pub(crate) fn style_plain_scrollbar(sb: &mut Scrollbar, pal: Palette) {
     sb.set_slider_frame(FrameType::RoundedBox);
     // 箭头图案是按 labelcolor 画的，跟槽底同色就看不见了
     sb.set_label_color(pal.card);
+    SCROLLBARS.with(|list| {
+        let mut list = list.borrow_mut();
+        let ptr = sb.as_widget_ptr();
+        if !list.iter().any(|s| s.as_widget_ptr() == ptr) {
+            list.push(sb.clone());
+        }
+    });
+}
+
+/// 按光标位置刷所有滚动条的滑块色：悬浮时换悬浮色，其余恢复静止色
+fn refresh_scrollbar_hover() {
+    let pal = current_pal();
+    SCROLLBARS.with(|list| {
+        for mut sb in list.borrow_mut().iter().cloned() {
+            let want = if sb.active() && mouse_over(&sb) { pal.field_hover } else { pal.border };
+            if sb.selection_color() != want {
+                sb.set_selection_color(want);
+            }
+        }
+    });
 }
 
 /// 滚动条滑块：圆头细条；两端箭头按钮用的是同一个框型（尺寸只有 8x8），直接跳过不画
@@ -913,6 +1247,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     for label in [t!("tab_sites"), t!("tab_proxy")] {
         let mut b = Button::default().with_label(&label);
         b.visible_focus(false);
+        attach_hover(&mut b, Hover::Seg);
         tab_btns.push(b);
     }
     tabs.end();
@@ -930,6 +1265,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
     for label in [t!("theme_system"), t!("theme_dark"), t!("theme_light")] {
         let mut b = Button::default().with_label(&label);
         b.visible_focus(false);
+        attach_hover(&mut b, Hover::Seg);
         theme_btns.push(b);
     }
     seg.end();
@@ -1234,6 +1570,7 @@ pub fn build(config: &AppConfig, pal: Palette) -> View {
 
     overlay.end();
     overlay.hide();
+    OVERLAY_ROOT.with(|c| *c.borrow_mut() = Some(overlay.clone()));
     win.end();
 
     View {
@@ -1667,8 +2004,17 @@ unsafe extern "system" fn dpi_wndproc(hwnd: isize, msg: u32, wp: usize, lp: isiz
     #[link(name = "user32")]
     unsafe extern "C" {
         fn CallWindowProcW(proc: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn LoadCursorW(inst: isize, name: *const u16) -> isize;
+        fn SetCursor(h: isize) -> isize;
     }
     const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_SETCURSOR: u32 = 0x0020;
+    // 光标压在禁用的控件上时显示「禁止」（圆圈斜杠）
+    if msg == WM_SETCURSOR && (lp & 0xFFFF) == 1 && DISABLED_HOVER.with(|c| c.get()) {
+        const IDC_NO: usize = 32648;
+        unsafe { SetCursor(LoadCursorW(0, IDC_NO as *const u16)) };
+        return 1;
+    }
     let old = OLD_WNDPROC.load(std::sync::atomic::Ordering::Relaxed);
     let ret = unsafe { CallWindowProcW(old, hwnd, msg, wp, lp) };
     if msg == WM_DPICHANGED && !NORMALIZE_PENDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
