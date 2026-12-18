@@ -968,9 +968,15 @@ fn widget_screen_rect<W: WidgetExt>(w: &W) -> Option<(f32, f32, f32, f32)> {
 /// 非 Windows 平台没有物理/逻辑之分，FLTK 的根坐标就是屏幕坐标
 #[cfg(not(target_os = "windows"))]
 fn widget_screen_rect<W: WidgetExt>(w: &W) -> Option<(f32, f32, f32, f32)> {
+    let win = w.window()?;
     let (vx, vy, vw, vh) = visible_rect(w);
-    let (ox, oy) = (w.x_root() - w.x(), w.y_root() - w.y());
-    Some(((ox + vx) as f32, (oy + vy) as f32, vw as f32, vh as f32))
+    // 控件的 x()/y() 是窗口坐标，加上窗口自己的根坐标才是屏幕坐标
+    Some((
+        (win.x_root() + vx) as f32,
+        (win.y_root() + vy) as f32,
+        vw as f32,
+        vh as f32,
+    ))
 }
 
 /// 窗口的物理矩形（左、上、宽、高）
@@ -992,8 +998,7 @@ fn window_phys_rect<W: WindowExt + ?Sized>(win: &W) -> Option<(i32, i32, i32, i3
 /// 非 Windows 平台没有物理/逻辑之分
 #[cfg(not(target_os = "windows"))]
 fn window_phys_rect<W: WindowExt + ?Sized>(win: &W) -> Option<(i32, i32, i32, i32)> {
-    let w: &dyn WindowExt = win;
-    Some((w.x_root(), w.y_root(), w.w(), w.h()))
+    Some((win.x_root(), win.y_root(), win.w(), win.h()))
 }
 
 /// 扁平滚动条：细条 + 平槽隐形 + 圆角滑块
